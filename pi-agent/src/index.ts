@@ -25,7 +25,8 @@ import type {
   ExtensionContext,
   SlashCommandInfo,
 } from "@earendil-works/pi-coding-agent";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
+import type { SessionInfo } from "@earendil-works/pi-coding-agent";
 import {
   WeChatBot,
   createLogger,
@@ -113,6 +114,45 @@ import {
   type ProjectConfig,
 } from "./settings.js";
 import { loadConfigs, saveUser, saveProject } from "./config-store.js";
+import {
+  addSession,
+  admitCurrent,
+  archiveSession,
+  isListed,
+  markEnabled,
+  newSessionBlocker,
+  orderedSessions,
+  ROSTER_LIMIT,
+  setPendingDestination,
+  touchSession,
+  type RosterSession,
+  type WorkspaceRoster,
+} from "./roster.js";
+import { createRosterStore } from "./roster-store.js";
+import {
+  buildAlreadyHere,
+  buildArchiveConfirm,
+  buildArchiveNothingToRelease,
+  buildDestinationMenu,
+  buildInternalCommandMissing,
+  buildNewSessionAck,
+  buildNewSessionCancelled,
+  buildOptionCancelled,
+  buildOutsideRoster,
+  buildResumeMenu,
+  buildReplaceAbandoned,
+  buildReplaceBusy,
+  buildReplaceFailed,
+  buildReplaceRefused,
+  buildRosterFull,
+  buildSeparatorUndelivered,
+  buildSwitchCancelled,
+  buildSwitchFailed,
+  buildSwitchSeparator,
+  buildSwitchWaiting,
+  type SessionMenuEntry,
+} from "./session-menu.js";
+import { createWechatOptionSet, type WechatOptionSet } from "./wechat-options.js";
 import { InactivityTimer } from "./timeout.js";
 import { buildHelpText, type HelpCommandEntry } from "./help.js";
 import {
@@ -167,20 +207,52 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// 模块级状态：ctx.newSession() 会重建扩展实例（旧实例 session_shutdown 停 bot、
-// 新实例 session_start 接管）。这些标志跨实例保留，让新实例自动重连并回执 /new 确认。
-let restartAfterReplace = false;
-let pendingAck: { reply: IncomingMessage; text: string } | null = null;
+// 模块级状态：会话替换（新建或切入）会重建扩展实例（旧实例 session_shutdown 停 bot、
+// 新实例 session_start 接管）。这些请求与待发通知跨实例保留（ADR-0018 / 0021）。
+type ReplaceAction =
+  | { kind: "new" }
+  | { kind: "switch"; sessionPath: string; label: string };
+
+interface ReplaceRequest {
+  action: ReplaceAction;
+  msg: IncomingMessage;
+  /** 从「归档后去向」菜单发起：成功后不再需要必选去向。 */
+  fromDestination: boolean;
+  at: number;
+}
+
+let pendingReplace: ReplaceRequest | null = null;
+
+/** 重连成功后要补发的通知：/new 的回执，或切换分隔提示（ADR-0021 的闸门）。 */
+let pendingAfterReconnect:
+  | { kind: "new-ack"; reply: IncomingMessage }
+  | { kind: "switch"; reply: IncomingMessage; label: string }
+  | null = null;
+
+/** 切换受理后到达的正文：目标会话就绪且分隔提示送达前不派发（ADR-0021）。 */
+const heldMessages: IncomingMessage[] = [];
 
 // 远端豁免（adr/0014）：微信连接期间 arm，断开即 disarm。解除函数同样跨实例保留——
 // 旧实例 session_shutdown 停 bot 时要用它释放占用。
 let disarmConfirmGate: (() => void) | undefined;
 
-// 会话控制方法（newSession 等）只存在于**命令** ctx（pi 1.4）。事件 handler 拿不到命令 ctx，
-// 唯一官方通道是把这个内部命令经 sendUserMessage 派发：pi 会用 runner.createCommandContext()
-// 调它的 handler（agent-session.js `_tryExecuteExtensionCommand`），拿到新鲜命令 ctx。
-const INTERNAL_NEW_COMMAND = "wechat-internal-new";
+// 会话控制方法（newSession / switchSession）只存在于**命令** ctx（pi 1.4）。事件 handler
+// 拿不到命令 ctx，唯一官方通道是把这个内部命令经 sendUserMessage 派发：pi 会用
+// runner.createCommandContext() 调它的 handler（agent-session.js `_tryExecuteExtensionCommand`），
+// 拿到新鲜命令 ctx。请求体带动作类型，新建与切入共用同一条通道（ADR-0018）。
+const INTERNAL_SESSION_COMMAND = "wechat-internal-session";
 let localTransportOwner: symbol | null = null;
+
+/**
+ * 仅供测试：清空跨实例的模块级导航状态。
+ * 真实运行时这些状态必须跨 session_shutdown / session_start 存活（替换交接就在那道缝里），
+ * 所以不能放在 shutdownBot 里清；测试隔离只能显式调这个。
+ */
+export function __resetSessionNavigationStateForTests(): void {
+  pendingReplace = null;
+  pendingAfterReconnect = null;
+  heldMessages.length = 0;
+}
 
 /**
  * 报文身份（adr/0015 的 Duplicate）：取 wire 上的 client_id。
@@ -203,12 +275,15 @@ export default function wechatBridge(pi: ExtensionAPI) {
   let currentAbort: (() => void) | undefined;
   let startPromise: Promise<void> | null = null;
   let bridgeError: string | undefined;
-  /**
-   * 待处理的微信 /new 请求：派发方与内部命令 handler 在同一扩展实例内交接（adr/0014）。
-   * `at` 用于丢弃残留请求——`pi.sendUserMessage` 是「发后不管」，handler 若未被执行则无人清空。
-   */
-  let pendingNewRequest: { msg: IncomingMessage; at: number } | null = null;
-  const PENDING_NEW_REQUEST_TTL_MS = 30_000;
+  /** 微信文字选项的当前一组编号（ADR-0020）：实例级，重连/替换即失效。 */
+  let pendingOptions:
+    | {
+        stage: "resume" | "archive-confirm" | "archive-destination";
+        options: WechatOptionSet<OptionAction>;
+      }
+    | null = null;
+  /** 切换受理后的 2 秒等待提示（ADR-0021）：每轮至多一次。 */
+  let switchWaitTimer: ReturnType<typeof setTimeout> | null = null;
 
   // 配置 + 命令穿透（adr/0007）
   let userConfig: UserConfig = defaultUserConfig();
@@ -230,6 +305,13 @@ export default function wechatBridge(pi: ExtensionAPI) {
   const journal = createJournal(
     join(getAgentDir(), "wechat-journal.jsonl"),
     (e) => log.error("journal error", { error: String(e) }),
+  );
+
+  // 微信可恢复名单（ADR-0018 / 0019）：按工作目录持久化，名单引用原生 pi 会话文件。
+  let rosterLoaded = false;
+  const rosterStore = createRosterStore(
+    join(getAgentDir(), "wechat-roster.json"),
+    (e) => log.error("roster store error", { error: String(e) }),
   );
 
   // 桥侧进程内计数（adr/0013）：/status 展示用，随扩展实例重建归零。
@@ -400,7 +482,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
     pluginDescriptions = new Map<string, string>();
     for (const c of pi.getCommands()) {
       if (c.name === "wechat" || c.name === "wechat-setting") continue;
-      if (c.name === INTERNAL_NEW_COMMAND) continue;
+      if (c.name === INTERNAL_SESSION_COMMAND) continue;
       if (!(await isPassthroughEligible(c))) continue;
       pluginSources.set(c.name.toLowerCase(), c.source);
       pluginDescriptions.set(c.name.toLowerCase(), c.description ?? "");
@@ -449,7 +531,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
     }
     for (const c of pi.getCommands()) {
       if (c.name === "wechat" || c.name === "wechat-setting") continue;
-      if (c.name === INTERNAL_NEW_COMMAND) continue;
+      if (c.name === INTERNAL_SESSION_COMMAND) continue;
       if (!(await isPassthroughEligible(c))) continue;
       items.push({
         id: c.name.toLowerCase(),
@@ -461,6 +543,358 @@ export default function wechatBridge(pi: ExtensionAPI) {
       });
     }
     return items;
+  }
+
+  // ── WeChat session navigation（ADR-0018 / 0019 / 0020 / 0021） ────────
+
+  type OptionAction =
+    | { kind: "switch"; path: string; label: string }
+    | { kind: "archive-confirm" }
+    | { kind: "new" };
+
+  const PENDING_REPLACE_TTL_MS = 30_000;
+  const SWITCH_WAIT_NOTICE_MS = 2_000;
+  const REPLACE_IDLE_POLL_MS = 250;
+  /** 等空闲的上限（250ms × 120 ≈ 30s）：超出就放弃并告知，不无限轮询。 */
+  const REPLACE_IDLE_POLL_LIMIT = 120;
+  const SWITCH_NOTICE_ATTEMPTS = 3;
+
+  /** 当前 pi 会话文件路径：名单里的身份。拿不到就不做归属判定（不编造）。 */
+  function currentSessionPath(ctx: ExtensionContext): string | undefined {
+    try {
+      const path = ctx.sessionManager?.getSessionFile?.();
+      return typeof path === "string" && path !== "" ? path : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function ensureRosterLoaded(): Promise<void> {
+    if (rosterLoaded) return;
+    rosterLoaded = true;
+    await rosterStore.load();
+  }
+
+  /** 会话文件的展示名与条数（pi 原生选择器口径），列表与入名单都用它。 */
+  async function sessionInfos(cwd: string): Promise<Map<string, SessionInfo>> {
+    try {
+      const infos = await SessionManager.list(cwd);
+      return new Map(infos.map((info) => [info.path, info]));
+    } catch (e) {
+      log.warn("session list unavailable", { cwd, error: String(e) });
+      return new Map();
+    }
+  }
+
+  function labelFor(info: SessionInfo | undefined, fallbackPath: string): string {
+    const name = info?.name?.trim();
+    if (name) return name;
+    const first = info?.firstMessage?.trim();
+    if (first && first !== "(no messages)") {
+      return textPreviewFor({ text: first, type: "text" }).slice(0, 24);
+    }
+    return basename(fallbackPath, ".jsonl");
+  }
+
+  async function menuEntries(
+    ctx: ExtensionContext,
+    roster: WorkspaceRoster,
+    current: string | undefined,
+  ): Promise<Array<SessionMenuEntry & { path: string }>> {
+    const infos = await sessionInfos(ctx.cwd);
+    return orderedSessions(roster).map((session, index) => {
+      const info = infos.get(session.path);
+      return {
+        number: index + 1,
+        path: session.path,
+        label: labelFor(info, session.path),
+        lastVisitedAt: session.lastVisitedAt,
+        messageCount: info?.messageCount ?? session.messageCount,
+        current: session.path === current,
+      };
+    });
+  }
+
+  /** 切换受理后的等待提示：超过 2 秒才发、每轮至多一次（ADR-0021）。 */
+  function startSwitchWaitNotice(msg: IncomingMessage): void {
+    if (switchWaitTimer) clearTimeout(switchWaitTimer);
+    switchWaitTimer = setTimeout(() => {
+      switchWaitTimer = null;
+      void sendTextReply(msg, buildSwitchWaiting()).catch((e) =>
+        log.warn("switch wait notice failed", { error: String(e) }),
+      );
+    }, SWITCH_WAIT_NOTICE_MS);
+  }
+
+  function clearSwitchWaitNotice(): void {
+    if (!switchWaitTimer) return;
+    clearTimeout(switchWaitTimer);
+    switchWaitTimer = null;
+  }
+
+  /** 切换还在路上（已受理未完成）：此间到达的正文既不派发也不归组。 */
+  function isSwitchPending(): boolean {
+    if (pendingAfterReconnect?.kind === "switch") return true;
+    return pendingReplace?.action.kind === "switch";
+  }
+
+  /** 撤掉内存去重键后暂存：目标会话就绪后重新走完整派发，平台重投也不会被误判重复。 */
+  function holdMessage(msg: IncomingMessage): void {
+    heldMessages.push(msg);
+    forgetClientIds([msg]);
+    log.info("message held until session switch completes", {
+      held: heldMessages.length,
+    });
+  }
+
+  async function dropHeldMessages(reason: string): Promise<void> {
+    if (heldMessages.length === 0) return;
+    const count = heldMessages.length;
+    for (const msg of heldMessages.splice(0)) forgetClientIds([msg]);
+    log.warn("held messages dropped", { reason, count });
+  }
+
+  /** 分隔提示最多试三次：未送达就不放行等待中的正文（ADR-0021）。 */
+  async function sendSwitchSeparator(reply: IncomingMessage, label: string): Promise<boolean> {
+    for (let attempt = 1; attempt <= SWITCH_NOTICE_ATTEMPTS; attempt++) {
+      try {
+        await sendTextReply(reply, buildSwitchSeparator(label));
+        return true;
+      } catch (e) {
+        log.warn("switch separator not delivered", {
+          attempt,
+          error: String(e),
+        });
+        await sleep(500 * attempt);
+      }
+    }
+    return false;
+  }
+
+  async function drainHeldMessages(ctx: ExtensionContext): Promise<void> {
+    if (heldMessages.length === 0) return;
+    const pending = heldMessages.splice(0);
+    log.info("releasing held messages after switch", { count: pending.length });
+    for (const msg of pending) await trackInbound(dispatchMessage(msg, ctx));
+  }
+
+  /** 归档后必选去向：剩余会话占 1–4，新建固定 5（ADR-0018）。 */
+  async function sendDestinationMenu(
+    ctx: ExtensionContext,
+    msg: IncomingMessage,
+  ): Promise<void> {
+    const entries = (await menuEntries(ctx, rosterStore.workspace(ctx.cwd), currentSessionPath(ctx))).slice(0, 4);
+    pendingOptions = {
+      stage: "archive-destination",
+      options: createWechatOptionSet<OptionAction>([
+        ...entries.map((entry) => ({
+          number: entry.number,
+          value: { kind: "switch" as const, path: entry.path, label: entry.label },
+        })),
+        { number: 5, value: { kind: "new" as const } },
+      ]),
+    };
+    await sendTextReply(msg, buildDestinationMenu(entries));
+  }
+
+  function internalCommandReady(): boolean {
+    return pi
+      .getCommands()
+      .some((c) => c.name === INTERNAL_SESSION_COMMAND && c.source === "extension");
+  }
+
+  /** 会话替换前置自检（ADR-0014 D3）：未 armed 就明确拒绝，不让用户干等。 */
+  function replaceRefusal(): string | null {
+    const gateMode = confirmGateMode();
+    if (gateMode === "armed") return null;
+    const probeError = confirmGateLastError();
+    const reason = probeError
+      ? `the confirm-gate API raised: ${probeError}`
+      : gateMode === "off"
+        ? "Start pi with --unattended-confirm (and make sure the selector extension is installed)."
+        : "The bridge has not armed the exemption yet; check `/unattended status` in the pi terminal.";
+    log.warn("session replace refused — unattended exemption not armed", {
+      mode: gateMode,
+      probeError,
+    });
+    return buildReplaceRefused(gateMode, reason);
+  }
+
+  /**
+   * 把一次会话替换交给内部命令执行（ADR-0014 补充 2）：事件 ctx 没有会话控制方法，
+   * 只能经 sendUserMessage 派发，由 pi 用新鲜命令 ctx 执行 handler。
+   */
+  async function requestReplace(
+    action: ReplaceAction,
+    msg: IncomingMessage,
+    fromDestination: boolean,
+  ): Promise<void> {
+    const refusal = replaceRefusal();
+    if (refusal) {
+      await sendTextReply(msg, refusal);
+      return;
+    }
+    if (!internalCommandReady()) {
+      log.error("internal command unavailable — refusing session replace", {
+        command: INTERNAL_SESSION_COMMAND,
+      });
+      await sendTextReply(msg, buildInternalCommandMissing(INTERNAL_SESSION_COMMAND));
+      return;
+    }
+    if (pendingReplace && Date.now() - pendingReplace.at <= PENDING_REPLACE_TTL_MS) {
+      await sendTextReply(msg, buildReplaceBusy());
+      return;
+    }
+    pendingReplace = { action, msg, fromDestination, at: Date.now() };
+    // 「已受理」回执放在派发点：handler 可能永远不执行（命令缺失、实例被替换）。
+    // 切换不发即时回执——ADR-0021 只允许超过 2 秒时发一次等待提示。
+    if (action.kind === "new") {
+      await sendTextReply(msg, bridgeNotices.newSessionStarting());
+    } else {
+      startSwitchWaitNotice(msg);
+    }
+    // 旧会话的在途轮次先跑完再换（ADR-0021）：派发放到空闲后再做，不在派发链上等。
+    void dispatchReplaceWhenIdle();
+  }
+
+  /** 等 pi 空闲后再把会话替换交给内部命令；等待期间到达的正文由 isSwitchPending 暂存。 */
+  async function dispatchReplaceWhenIdle(): Promise<void> {
+    let polls = 0;
+    for (;;) {
+      const request = pendingReplace;
+      if (!request) return;
+      if (!connected) {
+        pendingReplace = null;
+        clearSwitchWaitNotice();
+        log.warn("session replace abandoned — bridge not connected", {
+          kind: request.action.kind,
+        });
+        return;
+      }
+      const busy =
+        activeTurn !== null ||
+        pendingTurns.length > 0 ||
+        (inboundContext ? !inboundContext.isIdle() : false);
+      if (!busy) break;
+      if (++polls > REPLACE_IDLE_POLL_LIMIT) {
+        pendingReplace = null;
+        clearSwitchWaitNotice();
+        log.warn("session replace abandoned — pi stayed busy", {
+          kind: request.action.kind,
+        });
+        await sendTextReply(request.msg, buildReplaceAbandoned()).catch((e) =>
+          log.warn("replace abandon notice failed", { error: String(e) }),
+        );
+        return;
+      }
+      await sleep(REPLACE_IDLE_POLL_MS);
+    }
+    const request = pendingReplace;
+    if (!request) return;
+    // 等空闲可能胜过 TTL：派发前刷新时间戳，否则 handler 会把合法请求当残留丢弃。
+    request.at = Date.now();
+    log.debug("session replace dispatched", {
+      command: INTERNAL_SESSION_COMMAND,
+      kind: request.action.kind,
+      fromDestination: request.fromDestination,
+    });
+    try {
+      pi.sendUserMessage(`/${INTERNAL_SESSION_COMMAND}`, {
+        expandPromptTemplates: true,
+      });
+    } catch (e) {
+      pendingReplace = null;
+      clearSwitchWaitNotice();
+      await sendTextReply(
+        request.msg,
+        buildReplaceFailed(e instanceof Error ? e.message : String(e)),
+      );
+    }
+  }
+
+  /** 选项命中后的动作：会话操作都在这里收口，不进 Turn。 */
+  async function runOptionAction(
+    action: OptionAction,
+    msg: IncomingMessage,
+    ctx: ExtensionContext,
+    fromDestination: boolean,
+  ): Promise<void> {
+    switch (action.kind) {
+      case "switch": {
+        if (action.path === currentSessionPath(ctx)) {
+          await sendTextReply(msg, buildAlreadyHere());
+          return;
+        }
+        await requestReplace(
+          { kind: "switch", sessionPath: action.path, label: action.label },
+          msg,
+          fromDestination,
+        );
+        return;
+      }
+      case "new": {
+        await requestReplace({ kind: "new" }, msg, fromDestination);
+        return;
+      }
+      case "archive-confirm": {
+        const current = currentSessionPath(ctx);
+        const result = rosterStore.update(ctx.cwd, (roster) => archiveSession(roster, current).roster);
+        log.info("session archived", {
+          archived: result.archived.length,
+          listed: result.sessions.length,
+        });
+        await sendDestinationMenu(ctx, msg);
+        return;
+      }
+    }
+  }
+
+  /**
+   * 微信会话操作的入口（ADR-0020）：数字选项与「必选去向」在这里拦下，
+   * 不进归组、不产生 Turn。返回 `true` = 这条消息已被消费。
+   */
+  async function handleSessionInteraction(
+    msg: IncomingMessage,
+    intent: CommandIntent,
+    ctx: ExtensionContext,
+  ): Promise<boolean> {
+    if (pendingOptions) {
+      const stage = pendingOptions.stage;
+      const options = pendingOptions.options;
+      const resolution = options.resolve(msg.text);
+      if (resolution.kind === "miss") {
+        const isNewCommand = intent.kind === "native" && intent.id === "new";
+        // 必选去向：正文与 /new 都改为重发选项（不送去 pi）。其它原生命令照常执行——
+        // 否则去向阶段连 stop / status 都被堵住（ADR-0021 要求 stop 始终可用）。
+        if (stage === "archive-destination" && (intent.kind !== "native" || isNewCommand)) {
+          await sendDestinationMenu(ctx, msg);
+          return true;
+        }
+        // 普通选择：结束这次选择，按正常输入路由。
+        pendingOptions = null;
+        return false;
+      }
+      pendingOptions = null;
+      if (resolution.kind === "cancel") {
+        log.info("session option cancelled", { stage });
+        await sendTextReply(msg, buildOptionCancelled());
+        return true;
+      }
+      await runOptionAction(resolution.value, msg, ctx, stage === "archive-destination");
+      return true;
+    }
+
+    // 归档后尚未选定去向（例如重连后）：下一条普通正文或 /new 先发最新选项，
+    // 旧编号不生效（ADR-0018 的重连规则）。
+    const roster = rosterStore.workspace(ctx.cwd);
+    if (
+      roster.pendingDestination &&
+      (intent.kind === "message" || (intent.kind === "native" && intent.id === "new"))
+    ) {
+      await sendDestinationMenu(ctx, msg);
+      return true;
+    }
+    return false;
   }
 
   // ── Inactivity timeout ───────────────────────────────────────────────
@@ -657,6 +1091,12 @@ export default function wechatBridge(pi: ExtensionAPI) {
     );
     // 当前 run 归属（adr/0016）：来源靠 claim 判定，不靠 prompt 文本。
     lines.push(`Origin: ${originLabel(runOrigin)}`);
+    // 可恢复名单占用（ADR-0018 的 P1 验收）：当前会话在不在名单里一目了然。
+    const roster = rosterStore.workspace(ctx.cwd);
+    const currentPath = currentSessionPath(ctx);
+    lines.push(
+      `Sessions: ${roster.sessions.length}/${ROSTER_LIMIT}${isListed(roster, currentPath) ? " (current listed)" : " (current not listed)"}`,
+    );
     const bridge = formatBridgeCounters(metrics.snapshot());
     if (bridge) lines.push(bridge);
     return lines.join("\n");
@@ -801,15 +1241,39 @@ export default function wechatBridge(pi: ExtensionAPI) {
     }
   }
 
+  /**
+   * 回放的归属闸门（ADR-0021）：工作目录与目标 pi 会话都必须与当前一致。
+   * 旧记录没有这两个字段，视为无法证明归属——不提交给当前会话。
+   */
+  function replayOwnedByCurrent(entry: { cwd?: string; sessionPath?: string }, ctx: ExtensionContext): boolean {
+    const current = currentSessionPath(ctx);
+    if (!entry.cwd || !entry.sessionPath || !current) return false;
+    return entry.cwd === ctx.cwd && entry.sessionPath === current;
+  }
+
   // 崩溃回放（adr/0011）：重放 journal 中「有 admitted 无 settled」的文本 turn。
   // 回放的 turn 已 admitted（即已授权），绕过鉴权与欢迎语，直接入队处理。
   async function replayJournalTurns(): Promise<void> {
     const entries = await journal.replayUnsettled();
+    const ctx = inboundContext;
+    if (!ctx) return;
+    let skipped = 0;
     for (const entry of entries) {
+      if (!replayOwnedByCurrent(entry, ctx)) {
+        // 归属不符或无法证明：不交给当前会话（ADR-0021）。
+        skipped++;
+        log.warn("journal entry skipped — session ownership not proven", {
+          turnId: entry.turnId,
+          cwd: entry.cwd,
+          hasSessionPath: Boolean(entry.sessionPath),
+        });
+        continue;
+      }
       for (const clientId of entry.clientIds) seen.remember(clientId);
     }
     for (const entry of entries) {
       if (!connected) break;
+      if (!replayOwnedByCurrent(entry, ctx)) continue;
       if (entry.buffered && entry.clientIds.length && entry.clientIds.every((id) => seen.isPersisted(id))) {
         await journal.settle(entry.turnId);
         continue;
@@ -863,48 +1327,66 @@ export default function wechatBridge(pi: ExtensionAPI) {
    * 而桥日常持有的是事件 ctx（session_start / bot 回调）——会话替换后重连的实例里
    * `ctx.newSession` 根本不存在。详见 adr/0014。
    */
-  async function performNewSession(cmdCtx: ExtensionCommandContext): Promise<void> {
-    const request = pendingNewRequest;
-    pendingNewRequest = null;
+  /**
+   * 真正的会话替换（新建或切入）：由内部命令 handler 调用，拿到的是**命令级** ctx。
+   *
+   * 为什么绕一圈：pi 1.4 把 newSession/switchSession/fork 只挂在 ExtensionCommandContext 上，
+   * 而桥日常持有的是事件 ctx（session_start / bot 回调）——会话替换后重连的实例里
+   * `ctx.newSession` 根本不存在。详见 adr/0014。
+   */
+  async function performReplace(cmdCtx: ExtensionCommandContext): Promise<void> {
+    const request = pendingReplace;
+    pendingReplace = null;
     // 防误触：TUI 里手敲内部命令不产生任何副作用；过期请求同样丢弃（派发是发后不管，
     // handler 未被派发时请求会残留，见 adr/0014）。
     const ageMs = request ? Date.now() - request.at : 0;
-    if (!request || ageMs > PENDING_NEW_REQUEST_TTL_MS) {
-      cmdCtx.ui.notify("wechat-internal-new 仅由微信桥调用，已忽略", "warning");
-      log.warn("internal /new invoked without a live WeChat request", { ageMs });
+    if (!request || ageMs > PENDING_REPLACE_TTL_MS) {
+      cmdCtx.ui.notify(`${INTERNAL_SESSION_COMMAND} 仅由微信桥调用，已忽略`, "warning");
+      log.warn("internal session command invoked without a live WeChat request", { ageMs });
       return;
     }
 
-    const { msg } = request;
-    // 「Starting…」回执已在派发点发出：handler 可能根本跑不到（见 adr/0014 补充 4）。
-    restartAfterReplace = true;
-    pendingAck = {
-      reply: msg,
-      text: "New session started. Previous conversation archived; WeChat connection restored.",
-    };
+    const { action, msg } = request;
+    // 「已受理」回执已在派发点发出（见 adr/0014 补充 4）；切换的分隔提示留到重连后。
+    pendingAfterReconnect =
+      action.kind === "new"
+        ? { kind: "new-ack", reply: msg }
+        : { kind: "switch", reply: msg, label: action.label };
 
     try {
-      const result = await cmdCtx.newSession();
+      const result =
+        action.kind === "new"
+          ? await cmdCtx.newSession()
+          : await cmdCtx.switchSession(action.sessionPath);
       if (result && result.cancelled) {
-        // pi 侧被某个 session_before_switch handler 取消：会话未替换，必须回滚标志，
-        // 否则下一次真实 session_start 会误触发重连并补发这条过期 ack。
-        restartAfterReplace = false;
-        pendingAck = null;
-        log.info("new session cancelled by extension");
+        // pi 侧取消了替换：会话未变，必须回滚待发通知，否则下一次真实 session_start
+        // 会误触发重连并补发过期回执（adr/0014 D4）。
+        pendingAfterReconnect = null;
+        clearSwitchWaitNotice();
+        log.info("session replace cancelled by extension", { kind: action.kind });
         await sendTextReply(
           msg,
-          "New session cancelled. Current session is unchanged.",
+          action.kind === "new" ? buildNewSessionCancelled() : buildSwitchCancelled(),
         );
+        await dropHeldMessages("replace-cancelled");
         return;
       }
-      log.info("new session started", { via: INTERNAL_NEW_COMMAND });
+      log.info("session replaced", {
+        kind: action.kind,
+        via: INTERNAL_SESSION_COMMAND,
+      });
     } catch (e) {
-      restartAfterReplace = false;
-      pendingAck = null;
+      pendingAfterReconnect = null;
+      clearSwitchWaitNotice();
+      const error = e instanceof Error ? e.message : String(e);
+      log.error("session replace failed", { kind: action.kind, error });
       await sendTextReply(
         msg,
-        `Failed to start new session: ${e instanceof Error ? e.message : String(e)}`,
+        action.kind === "new"
+          ? `Failed to start new session: ${error}`
+          : buildSwitchFailed(error),
       );
+      await dropHeldMessages("replace-failed");
     }
   }
 
@@ -973,89 +1455,59 @@ export default function wechatBridge(pi: ExtensionAPI) {
           );
           return false;
         }
-
-        // 远端豁免未生效时，session_before_switch 的 TUI 确认框会永久阻塞本调用（adr/0014）。
-        // 先自检并直接拒绝，别让用户在微信里干等一个永不返回的 /new。
-        const gateMode = confirmGateMode();
-        if (gateMode !== "armed") {
-          // 接口探测本身抛错（例如 selector 侧旧 ctx）与「无许可」是两回事，别给错指引。
-          const probeError = confirmGateLastError();
-          log.warn("new session refused — unattended exemption not armed", {
-            mode: gateMode,
-            probeError,
-          });
-          const reason = probeError
-            ? `the confirm-gate API raised: ${probeError}`
-            : gateMode === "off"
-              ? "Start pi with --unattended-confirm (and make sure the selector extension is installed)."
-              : "The bridge has not armed the exemption yet; check `/unattended status` in the pi terminal.";
-          await sendTextReply(
-            msg,
-            "Cannot start a new session: a TUI confirmation prompt would block it.\n" +
-              `Reason: exemption=${gateMode}. ${reason}`,
-          );
+        // 名单满额就不新建（ADR-0018）：不自动淘汰，也不把旧会话当成已归档。
+        const current = currentSessionPath(ctx);
+        const blocker = newSessionBlocker(rosterStore.workspace(ctx.cwd), current);
+        if (blocker !== "ok") {
+          log.info("new session refused — roster full", { blocker, currentListed: blocker === "full-current-listed" });
+          await sendTextReply(msg, buildRosterFull(blocker === "full-current-listed"));
           return false;
         }
-
-        // 派发是「发后不管」：命令缺失时 prompt() 会把 /<name> 当普通用户文本送给模型
-        // （真实 turn、烧 token），用户却收不到任何回执。先确认内部命令确实以本名注册
-        // （重名会被消歧成 `wechat-internal-new:1`，见 adr/0014 补充 2/4）。
-        const internalCommandReady = pi
-          .getCommands()
-          .some((c) => c.name === INTERNAL_NEW_COMMAND && c.source === "extension");
-        if (!internalCommandReady) {
-          log.error("internal command unavailable — refusing /new", {
-            command: INTERNAL_NEW_COMMAND,
-          });
-          await sendTextReply(
-            msg,
-            `Cannot start a new session: the bridge's internal command /${INTERNAL_NEW_COMMAND} is not registered (another extension may have taken the name). Restart pi and check for extension conflicts.`,
-          );
+        await requestReplace({ kind: "new" }, msg, false);
+        return false;
+      }
+      case "resume": {
+        const current = currentSessionPath(ctx);
+        const roster = rosterStore.workspace(ctx.cwd);
+        const entries = await menuEntries(ctx, roster, current);
+        pendingOptions = {
+          stage: "resume",
+          options: createWechatOptionSet<OptionAction>(
+            entries.map((entry) => ({
+              number: entry.number,
+              value: { kind: "switch" as const, path: entry.path, label: entry.label },
+            })),
+          ),
+        };
+        log.info("resume menu sent", { listed: entries.length, busy: !ctx.isIdle() });
+        await sendTextReply(msg, buildResumeMenu(entries));
+        return false;
+      }
+      case "archive": {
+        const current = currentSessionPath(ctx);
+        const roster = rosterStore.workspace(ctx.cwd);
+        if (roster.pendingDestination) {
+          // 归档已生效但去向未定：只重发去向，不回滚归档。
+          await sendDestinationMenu(ctx, msg);
           return false;
         }
-
-        // 单槽 pendingNewRequest：覆盖会让两条 /new 的回执对象错配、后一条被静默吞掉。
-        if (
-          pendingNewRequest &&
-          Date.now() - pendingNewRequest.at <= PENDING_NEW_REQUEST_TTL_MS
-        ) {
-          await sendTextReply(
-            msg,
-            "A /new request is already in progress — wait a few seconds and retry.",
-          );
+        if (!isListed(roster, current)) {
+          await sendTextReply(msg, buildArchiveNothingToRelease());
           return false;
         }
-
-        // 会话控制方法只存在于命令 ctx；事件 ctx（session_start 等）没有 newSession。
-        // 唯一官方通道是把内部命令经 sendUserMessage 派发：pi 用 runner.createCommandContext()
-        // 调它的 handler（agent-session.js `_tryExecuteExtensionCommand`），拿到新鲜命令 ctx。
-        pendingNewRequest = { msg, at: Date.now() };
-        // 「已受理」回执放在派发点而不是 handler 里：handler 可能永远不执行（命令缺失、
-        // 实例被替换、并发 /new），留在 handler 里就退化成「发了 /new 没反应」。
-        // 放在 sendUserMessage 之前也保证回执顺序先于 ack（adr/0014 补充 4）。
-        log.debug("new session request dispatched", {
-          command: INTERNAL_NEW_COMMAND,
-        });
+        const infos = await sessionInfos(ctx.cwd);
+        pendingOptions = {
+          stage: "archive-confirm",
+          options: createWechatOptionSet<OptionAction>(
+            [{ number: 1, value: { kind: "archive-confirm" } }],
+            [0],
+          ),
+        };
         await sendTextReply(
           msg,
-          bridgeNotices.newSessionStarting(),
+          buildArchiveConfirm(labelFor(infos.get(current!), current!)),
         );
-        try {
-          // pi.sendUserMessage() 返回 void（发后不管），替换完成时机不可知；
-          // 因此派发后一律不再触碰 ctx，由返回值 true 告知调用方（见 adr/0014）。
-          pi.sendUserMessage(`/${INTERNAL_NEW_COMMAND}`, {
-            expandPromptTemplates: true,
-          });
-        } catch (e) {
-          // 只有同步抛出（例如扩展实例已失效的 assertActive）能在这里观察到。
-          pendingNewRequest = null;
-          await sendTextReply(
-            msg,
-            `Failed to start new session: ${e instanceof Error ? e.message : String(e)}`,
-          );
-          return false;
-        }
-        return true;
+        return false;
       }
       case "help": {
         await sendTextReply(msg, helpText());
@@ -1192,6 +1644,34 @@ export default function wechatBridge(pi: ExtensionAPI) {
       seen.remember(clientId);
     }
 
+    // 微信会话操作（ADR-0020）：数字选项与必选去向在这里拦下——不归组、不进 Turn、
+    // 不写 pi 历史。命中就当场终结这条报文。
+    if (await handleSessionInteraction(msg, intent, ctx)) {
+      persistClientIds(clientIdsOf([msg]));
+      return;
+    }
+
+    // 切换还没完成（ADR-0021）：正文先等着，不落给旧会话；目标就绪且分隔提示送达后再派发。
+    if (isSwitchPending() && intent.kind === "message") {
+      holdMessage(msg);
+      return;
+    }
+
+    // 当前 pi 会话不在微信名单时，正文不写进去（ADR-0018）。
+    // 名单为空（从未启用）或拿不到会话路径时不判定，不编造限制。
+    if (intent.kind === "message") {
+      const current = currentSessionPath(ctx);
+      const roster = rosterStore.workspace(ctx.cwd);
+      if (current && roster.sessions.length > 0 && !isListed(roster, current)) {
+        log.warn("message dropped — current session not in WeChat roster", {
+          userId: msg.userId,
+        });
+        await sendTextReply(msg, buildOutsideRoster());
+        persistClientIds(clientIdsOf([msg]));
+        return;
+      }
+    }
+
     // 入站归组（adr/0015）：控制命令不受缓冲阻塞；拆包/积压由 flushGroups 统一派发。
     const decision = groups.admit(
       msg,
@@ -1311,11 +1791,15 @@ export default function wechatBridge(pi: ExtensionAPI) {
       return;
     }
     const turnId = randomUUID();
+    const owner = inboundContext
+      ? { cwd: inboundContext.cwd, sessionPath: currentSessionPath(inboundContext) }
+      : {};
     const work = journal.admit({
       turnId, userId: msg.userId, text: msg.text ?? "", type: "text",
       contextToken: msg._contextToken,
       timestamp: Number.isFinite(msg.timestamp.getTime()) ? msg.timestamp.toISOString() : "",
       clientIds: clientIdsOf([msg]), buffered: true,
+      ...owner,
     }).then((saved) => {
       if (saved) {
         bufferedIds.set(msg, turnId);
@@ -1380,6 +1864,9 @@ export default function wechatBridge(pi: ExtensionAPI) {
         ...(replaces.length ? { replaces } : {}),
         // 回放要靠它还原去重键，否则平台重投与回放撞车时会重复回复（adr/0015）。
         clientIds: clientIdsOf(messages),
+        // 归属（ADR-0021）：回放只交给同一个工作目录下的同一个 pi 会话。
+        cwd: ctx.cwd,
+        ...(currentSessionPath(ctx) ? { sessionPath: currentSessionPath(ctx)! } : {}),
       });
       // 未落盘就不打成功事件、不计数：失败由 onError 的 `journal error` 上报。
       if (!persisted && replaces.length) {
@@ -1410,6 +1897,10 @@ export default function wechatBridge(pi: ExtensionAPI) {
     pendingTurns.push(turn);
     for (const folded of historyTurns) await settleTurn(folded);
     noteQueueDepth();
+    // 名单的「最近访问」只算正式对话与成功切入（ADR-0018）。
+    rosterStore.update(ctx.cwd, (roster) =>
+      touchSession(roster, currentSessionPath(ctx), Date.now()),
+    );
 
     try {
       await bot!.sendTyping(reply.userId);
@@ -2048,6 +2539,8 @@ export default function wechatBridge(pi: ExtensionAPI) {
   };
 
   async function connectTransport(ctx: ExtensionContext): Promise<void> {
+    // 名单必须先载入：无包文件时写盘会覆盖已有名单（ADR-0018）。
+    await ensureRosterLoaded();
     // 单例锁（adr/0017）：一个 pi 进程最多持有一份微信传输。SDK 的游标存在共享的
     // FileStorage 里，双 poll 会互相推进游标——不是抢，而是双向静默丢消息。
     let lock: BridgeLockResult;
@@ -2160,6 +2653,29 @@ export default function wechatBridge(pi: ExtensionAPI) {
       if (stopping) return;
       connected = true;
       inboundContext = ctx;
+      // 启用状态与首次纳入（ADR-0018 / 0019）：只记工作目录级事实，不复制凭证。
+      // 首次启用把当前会话纳入名单；之后不再自动导入其它会话。
+      const connectedSession = currentSessionPath(ctx);
+      const connectedInfo = connectedSession
+        ? (await sessionInfos(ctx.cwd)).get(connectedSession)
+        : undefined;
+      const admission = rosterStore.update(ctx.cwd, (roster) => {
+        const enabled = markEnabled(roster);
+        // 拿不到会话路径时只记启用状态：空路径入名单会让后续正文全被「不在名单」拦下。
+        if (!connectedSession) return enabled;
+        return admitCurrent(enabled, {
+          path: connectedSession,
+          label: labelFor(connectedInfo, connectedSession),
+          lastVisitedAt: Date.now(),
+          messageCount: connectedInfo?.messageCount ?? 0,
+        });
+      });
+      if (connectedSession) {
+        log.info("workspace enabled for WeChat", {
+          enabled: admission.enabled,
+          listed: admission.sessions.length,
+        });
+      }
       // 占用远端豁免（adr/0014）：连接期间没有真人在 TUI 前，selector 的确认框按调用点
       // 声明的默认值直接放行。解除函数由 shutdownBot / 登录失败路径释放（幂等）。
       // 先释放再占用：登录中重复执行 /wechat 时不能覆盖上一份解除函数（否则引用计数泄漏，
@@ -2409,11 +2925,12 @@ export default function wechatBridge(pi: ExtensionAPI) {
     bridgeError = undefined;
   }
 
-  // 内部命令：微信 /new 的唯一执行入口（会话控制只存在于命令 ctx，见 adr/0014）。
-  pi.registerCommand(INTERNAL_NEW_COMMAND, {
-    description: "（内部）微信桥专用 /new 通道，请勿直接调用",
+  // 内部命令：微信端会话替换（新建 / 切入）的唯一执行入口。
+  // 会话控制方法只存在于命令 ctx（见 adr/0014），事件 ctx 拿不到。
+  pi.registerCommand(INTERNAL_SESSION_COMMAND, {
+    description: "（内部）微信桥专用会话替换通道，请勿直接调用",
     handler: async (_args, cmdCtx) => {
-      await performNewSession(cmdCtx);
+      await performReplace(cmdCtx);
     },
   });
 
@@ -2425,22 +2942,105 @@ export default function wechatBridge(pi: ExtensionAPI) {
   pi.on("session_shutdown", async () => {
     timeoutTimer?.disarm();
     timeoutTimer = null;
+    clearSwitchWaitNotice();
     await shutdownBot();
   });
 
+  /** 会话替换完成后记账（ADR-0018）：新建占名额、切入则前移最近访问，两种都清掉待定去向。 */
+  async function creditSessionAfterReplace(
+    ctx: ExtensionContext,
+    kind: "new-ack" | "switch",
+  ): Promise<void> {
+    const current = currentSessionPath(ctx);
+    if (!current) {
+      log.warn("session not credited to roster — current session path unavailable", { kind });
+      return;
+    }
+    const infos = await sessionInfos(ctx.cwd);
+    const info = infos.get(current);
+    const entry: RosterSession = {
+      path: current,
+      label: labelFor(info, current),
+      lastVisitedAt: Date.now(),
+      messageCount: info?.messageCount ?? 0,
+    };
+    let credited = true;
+    let reason: string | undefined;
+    const roster = rosterStore.update(ctx.cwd, (before) => {
+      if (kind === "new-ack") {
+        const result = addSession(before, entry);
+        credited = result.added;
+        reason = result.reason;
+        return setPendingDestination(result.roster, false);
+      }
+      return setPendingDestination(touchSession(before, current, entry.lastVisitedAt, entry.messageCount), false);
+    });
+    log.info("session replace credited", {
+      kind,
+      credited,
+      reason,
+      listed: roster.sessions.length,
+    });
+  }
+
+  /** 已启用目录且拿得到凭证时才自动连接（ADR-0019）：缺凭证不主动弹扫码。 */
+  async function hasStoredCredentials(): Promise<boolean> {
+    try {
+      const raw = await readFile(join(storageDir, "credentials.json"), "utf-8");
+      return raw.trim() !== "";
+    } catch {
+      return false;
+    }
+  }
+
   pi.on("session_start", async (_event, ctx) => {
+    await ensureRosterLoaded();
     await reloadConfig(ctx);
-    if (restartAfterReplace) {
-      restartAfterReplace = false;
+    const after = pendingAfterReconnect;
+    if (after) {
+      pendingAfterReconnect = null;
+      clearSwitchWaitNotice();
       // 新会话已就绪：用存储的凭证免扫码重登，恢复桥接。
       await startWechat(undefined, ctx);
-      const ack = pendingAck;
-      pendingAck = null;
-      if (ack) {
-        await sendTextReply(ack.reply, ack.text);
+      await creditSessionAfterReplace(ctx, after.kind);
+      if (!connected || !bot) {
+        log.warn("session replace notification skipped — bridge not connected", {
+          kind: after.kind,
+        });
+        await dropHeldMessages("reconnect-failed");
+        return;
       }
-    } else if (connected && bot) {
+      if (after.kind === "new-ack") {
+        await sendTextReply(after.reply, buildNewSessionAck());
+        return;
+      }
+      // 先发分隔提示，送达后才放行等待正文（ADR-0021）。
+      const delivered = await sendSwitchSeparator(after.reply, after.label);
+      if (!delivered) {
+        log.error("switch separator undelivered — held messages kept back");
+        // 下一次可回复时先补发分隔提示并说明实际已切换，再请用户重发（ADR-0021）。
+        await sendTextReply(
+          after.reply,
+          `${buildSwitchSeparator(after.label)}\n\n${buildSeparatorUndelivered()}`,
+        ).catch((e) => log.warn("separator fallback notice failed", { error: String(e) }));
+        await dropHeldMessages("separator-undelivered");
+        return;
+      }
+      await drainHeldMessages(ctx);
+      return;
+    }
+    if (connected && bot) {
       updateStatus(ctx);
+      return;
+    }
+    // 自动连接（ADR-0019）：只对启用过的目录，且必须已有可用凭证。
+    if (rosterStore.workspace(ctx.cwd).enabled && !connecting) {
+      if (await hasStoredCredentials()) {
+        log.info("auto-connect enabled workspace");
+        await startWechat(undefined, ctx);
+      } else {
+        log.info("auto-connect skipped — no stored credentials");
+      }
     }
   });
 }

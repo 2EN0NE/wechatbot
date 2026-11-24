@@ -2,11 +2,18 @@
  * 微信端命令分类（纯逻辑，无 IO / 无 pi 运行时依赖）。
  *
  * 命令分两类（见 docs/adr/0007-command-passthrough.md）：
- *  - 原生命令：桥重实现的 pi 能力（stop/esc、compact、new、status、help）。
+ *  - 原生命令：桥重实现的 pi 能力（stop/esc、compact、new、resume、archive、status、help）。
  *  - 插件命令：pi 的 skill / prompt / 扩展命令，按名字穿透。
  */
 
-export type NativeCommandId = "stop" | "compact" | "new" | "status" | "help";
+export type NativeCommandId =
+  | "stop"
+  | "compact"
+  | "new"
+  | "resume"
+  | "archive"
+  | "status"
+  | "help";
 
 export interface NativeCommand {
   id: NativeCommandId;
@@ -31,6 +38,19 @@ export const NATIVE_COMMANDS: NativeCommand[] = [
     description: "压缩上下文",
   },
   { id: "new", tokens: ["/new"], exempt: true, description: "开启新会话" },
+  {
+    id: "resume",
+    tokens: ["/resume"],
+    // 豁免：名单满额时只能靠归档腾位，关掉这两条会让 /new 彻底不可用（ADR-0018）。
+    exempt: true,
+    description: "切换到名单内其它会话",
+  },
+  {
+    id: "archive",
+    tokens: ["/archive"],
+    exempt: true,
+    description: "归档当前会话（从微信名单移除）",
+  },
   {
     id: "status",
     tokens: ["/status"],

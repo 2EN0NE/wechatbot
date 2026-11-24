@@ -31,6 +31,12 @@ export interface AdmittedEntry {
   /** 报文缓冲记录只在归组期间存在；逻辑 turn 的准入可原子取代它们。 */
   buffered?: true;
   replaces?: string[];
+  /**
+   * 归属（ADR-0021）：工作目录 + 目标 pi 会话文件路径。回放前必须与当前会话比对——
+   * 归属不符或无法证明的记录不得派发给当前会话。旧记录没有这两个字段。
+   */
+  cwd?: string;
+  sessionPath?: string;
 }
 
 export interface SettledEntry {
@@ -73,6 +79,10 @@ export function parseJournalLine(line: string): JournalEntry | null {
         contextToken: obj.contextToken,
         timestamp: typeof obj.timestamp === "string" ? obj.timestamp : "",
         clientIds: parseClientIds(obj.clientIds),
+        ...(typeof obj.cwd === "string" && obj.cwd !== "" ? { cwd: obj.cwd } : {}),
+        ...(typeof obj.sessionPath === "string" && obj.sessionPath !== ""
+          ? { sessionPath: obj.sessionPath }
+          : {}),
         ...(obj.buffered === true ? { buffered: true as const } : {}),
         ...(Array.isArray(obj.replaces) ? { replaces: parseClientIds(obj.replaces) } : {}),
       };

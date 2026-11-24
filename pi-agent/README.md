@@ -77,18 +77,43 @@ cp -r . ~/.pi/agent/extensions/wechat/
 |---|---|---|
 | `stop` / `/stop` / `esc` / `/esc` | 中止当前正在处理的轮次（排队的消息折叠进下一条入站消息作为历史上下文） | 恒可用（豁免） |
 | `/compact` | 触发上下文压缩（pi 忙时拒绝，提示先 stop） | 恒可用（豁免） |
-| `/new` | 开启新会话，旧会话归档（桥会自动重连，免扫码） | 恒可用（豁免） |
-| `/status` | 查询模型、token、成本、上下文占用 | 关 |
+| `/new` | 开启新会话（桥会自动重连，免扫码）；旧会话保留在微信可恢复名单里 | 恒可用（豁免） |
+| `/resume` | 列出可恢复名单（最近访问 + 记录条数），回数字切入其它会话 | 恒可用（豁免） |
+| `/archive` | 归档当前会话：先 `0/1` 确认，再从剩余会话或「新建」里选去向 | 恒可用（豁免） |
+| `/status` | 查询模型、token、成本、上下文占用、名单占用 | 关 |
 | `/help` | 说明 + 当前可用命令清单 | 开 |
 | 插件命令（`/skill:*`、prompt 模板、非交互扩展命令） | 穿透到 pi 执行，skill/prompt 的回复自然回微信 | 关 |
 
-`stop`/`esc`、`compact`、`new` 是紧急中止与收尾抓手，始终可用、不可关闭；`/help` 默认开（发现入口），其余命令默认关闭。在 pi 终端执行 `/wechat-setting` 打开面板，按「项目级 / 用户级」作用域 + 「原生 / 透传 / 设置」分区逐个配置；按 `/` 可逐字符筛选当前分区快速定位。
+`stop`/`esc`、`compact`、`new`、`resume`、`archive` 恒可用、不可关闭（名单满额时只能靠归档腾位，关掉会让 `/new` 彻底不可用）；`/help` 默认开（发现入口），其余命令默认关闭。在 pi 终端执行 `/wechat-setting` 打开面板，按「项目级 / 用户级」作用域 + 「原生 / 透传 / 设置」分区逐个配置；按 `/` 可逐字符筛选当前分区快速定位。
 
 每次（重）连接后，某微信用户发来**第一条消息**时会先收到一份 `/help` 欢迎语（同一连接期内每用户一次）；连接时 pi 终端也会显示一份。
 
 ### 不活跃超时
 
 pi 处理一个轮次时若超过阈值（默认 180 秒，可在 `/wechat-setting` 配置）无任何进展（无消息/工具更新），桥会向微信发送一次提示，附上最新流式回复文本，并提示可发送 `stop` 中止；不自动中止。每轮至多提示一次。
+
+### 会话导航（`/resume`、`/archive`）
+
+微信只维护一份**可恢复名单**，最多 5 个会话，引用 pi 原生的会话文件：正文、历史与压缩仍由 pi 管，
+桥不复制一份对话。首次 `/wechat` 连接时把当前会话纳入名单；之后 `/new` 建出的新会话各占一个名额，
+本地 TUI 切到别的会话不会被自动加进来。
+
+- `/resume` → 按最近一次正式对话或成功切入排出 1–5（带时间和「N 条记录」，当前项标「当前」）。
+  只回**整条纯数字**且命中本次列表的编号才算选择；其它回复结束选择、照常按普通对话处理。
+- `/archive` → `0` 取消 / `1` 确认，确认后当前会话退出名单（pi 原始会话和历史仍在），
+  接着**必须**选去向：剩余会话占 1–4，`5` 固定新建。这一步的选项外输入会重发选项，不产生对话。
+- 名单满 5 个时 `/new` 被拒：当前在名单内 → 先 `/archive`；当前在名单外 → 先 `/resume` 切入名单内会话再归档。
+- 切入成功后微信先收到 `=== 会话已切换 ===`，正文从它下面开始；切换期间（含 pi 忙时等待）发来的消息
+  会暂存到切换完成后再派发，超过 2 秒只提示一次「正在处理，空闲后自动切换」。
+- 微信里的命令、数字选项、选项提示与分隔提示都**不进 pi 对话历史**；选中当前会话只回执，不切换。
+
+以下目录会在 `/reload` 或重启后**自动连接**（无需再输 `/wechat`）：曾经成功连接过、且本地还有可用凭证。
+没有凭证时不自动弹扫码，仍由你手动 `/wechat`；自动连接同样先过单例锁，抢不到锁不会抢占。
+
+日志关键行：`workspace enabled for WeChat` / `resume menu sent` / `session archived` /
+`session replace dispatched` / `session replace credited` / `session replace cancelled by extension` /
+`switch separator not delivered` / `held messages dropped` / `journal entry skipped — session ownership not proven` /
+`auto-connect enabled workspace` / `auto-connect skipped — no stored credentials`。
 
 ### 远端豁免（`/new` 不被 TUI 确认框拦住）
 
@@ -111,21 +136,21 @@ pi 处理一个轮次时若超过阈值（默认 180 秒，可在 `/wechat-setti
 
 日志（`~/.pi/logs/wechat_<YYYYMMDD>.log`）关键行：`confirm gate armed` / `confirm gate disarmed` /
 `confirm gate disarm failed` / `new session refused — unattended exemption not armed` /
-`new session request dispatched`（已受理）/ `internal command unavailable — refusing /new` /
-`new session cancelled by extension` / `internal /new invoked without a live WeChat request`（残留请求被丢弃）。
+`session replace dispatched`（已受理）/ `internal command unavailable — refusing session replace` /
+`session replace cancelled by extension` / `internal session command invoked without a live WeChat request`（残留请求被丢弃）。
 
 注意：`/unattended` 是 **pi 终端的扩展命令**，微信端发它不会执行（会被当作普通消息），
 微信侧请用 `/status`（需先在 `/wechat-setting` 开启）或看拒绝回执/日志。
 
-`/new` 的执行入口是内部命令 `wechat-internal-new`：pi 1.4 的 `newSession` 只存在于命令 ctx，
+`/new`、`/resume` 的执行入口是内部命令 `wechat-internal-session`：pi 1.4 的 `newSession` / `switchSession` 只存在于命令 ctx，
 桥通过 `sendUserMessage(..., { expandPromptTemplates: true })` 派发它来拿到新鲜命令 ctx。
 该 API **返回 void（发后不管）**，派发完成时机不可知，因此派发后桥不再访问 ctx；
 TUI 自动补全里能看到这个名字，**勿手敲**（无待处理微信请求时它只提示并返回，超过 30s 的
 残留请求同样按无请求处理）。
 
-派发前桥做两项自检：内部命令是否真以本名注册（重名会被 pi 消歧成 `wechat-internal-new:1`，
+派发前桥做两项自检：内部命令是否真以本名注册（重名会被 pi 消歧成 `wechat-internal-session:1`，
 查不到就明确回执拒绝，而不是把它当普通消息送给模型烧 token）；是否已有未过期的在飞 `/new`
-（第二条直接回执 `already in progress`）。`Starting a new session…` 回执在**派发点**发出，
+（第二条直接回执 `already in progress`）。`正在开启新会话…` 回执在**派发点**发出，
 不依赖 handler 是否真的执行（见 `docs/adr/0014` 补充 4）。
 
 pi 1.4 起会话替换后**旧 ctx 立即失效**：若在日志里看到

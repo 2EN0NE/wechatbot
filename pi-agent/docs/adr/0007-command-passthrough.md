@@ -18,3 +18,11 @@
 原文「默认全关」是通用默认策略，不覆盖三条豁免，也不覆盖 [ADR-0009](0009-help-user-facing.md) 指定的 `/help` 默认开启。`/status` 仍默认关闭。用 [`test/commands.test.ts`](../../test/commands.test.ts) 与 [`test/settings.test.ts`](../../test/settings.test.ts) 验证原生与插件的识别、豁免和项目设置的继承。
 
 [ADR-0020](0020-wechat-text-options.md) 若获采纳，只有归档后去向选择期间直接输入 `/new` 才改为重发选项；这不是关闭该豁免命令，也不改变普通 `/new` 的路由。
+
+## 事后补充（2026-11-24）：豁免命令新增 `resume` / `archive`
+
+[ADR-0018](0018-wechat-session-navigation.md) 引入微信可恢复名单：名单满 5 个时 `/new` 拒绝并指向
+`/archive`。若这两条按通用默认关闭，用户会卡在「满额但无权归档」的死局——只能去 TUI 面板开命令。
+因此 `/resume`、`/archive` 加入豁免集（始终可用、不可关闭），原生命令表由五条变七条。
+这不改变「默认全关」对其它命令（含 `/status`）的语义，也不把会话操作变成对话：二者的输入在
+[ADR-0020](0020-wechat-text-options.md) 里与 pi 历史隔离。

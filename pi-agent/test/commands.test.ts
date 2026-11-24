@@ -105,13 +105,20 @@ describe("NATIVE_COMMANDS", () => {
     expect(nativeCommandById("help").exempt).toBe(false);
   });
 
-  it("lists six native commands", () => {
+  it("lists the native commands", () => {
     expect(NATIVE_COMMANDS.map((c) => c.id).sort()).toEqual([
+      "archive",
       "compact",
       "help",
       "new",
+      "resume",
       "status",
       "stop",
     ]);
+  });
+
+  it("会话管理命令恒可用：名单满时否则无法靠归档腾位（ADR-0018）", () => {
+    expect(nativeCommandById("archive").exempt).toBe(true);
+    expect(nativeCommandById("resume").exempt).toBe(true);
   });
 });
