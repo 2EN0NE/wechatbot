@@ -21,7 +21,7 @@ pi 是否正在处理轮次。只有空闲时才把新轮次交给 pi，否则�
 _Avoid_: occupied, running
 
 **Abort（中止）**：
-在运行中途取消活动轮次，由用户发送「stop」/「esc」消息触发（二者等价）。被中止的轮次不回复；排队的轮次折叠进下一条入站消息作为历史上下文。
+在运行中途取消活动轮次，由用户发送「stop」/「esc」消息触发（二者等价）。被中止的轮次不回复；命令到达时已排队的轮次折叠进下一条普通消息作为历史上下文，尚未归组的报文不受影响。
 _Avoid_: cancel, kill, interrupt
 
 **Stall（停滞）**：
@@ -75,6 +75,36 @@ _Avoid_: WAL, log file
 **Replay（回放）**：
 崩溃恢复后把 Journal 中「已准入未结算」的记录重新当作一个 turn 处理，语义为至少一次。
 _Avoid_: 仿真, resume, 重放消息
+**Split batch（拆包批次）**：
+平台因单条消息长度上限（微信约 6000 字符）把**一条**逻辑消息拆成的若干条入站报文。合并后仍是一个 Turn、一次回复。
+_Avoid_: merged message, 分段消息（「归组」是上位概念，见 Grouping 词条）
+
+**SDK delivery batch（SDK 投递批次）**：
+一次平台拉取结果中的报文交付集合。一个投递批次可包含多个逻辑消息；同一拆包批次也可横跨相邻投递批次。
+
+**Backlog（离线积压）**：
+桥未连接期间平台保留、重连后（含会话过期重登清空游标）一次投回的历史报文。在时间上与实时消息可区分（报文创建时间远早于当前）。
+_Avoid_: 补发, 漏消息, 历史消息
+
+**Grouping（归组）**：
+把「入站报文」映射成「逻辑消息」的那一步，是 Split batch 与 Backlog 两个判据的共同上位概念（代码里的 `InboundGroups` / `GroupedMessage`）。它**不是**一条语义捷径——不允许在这里做任何「合并成一条回复」的妥协，那由 Split batch 判据单独决定。
+_Avoid_: message group, merged message, batching（指代具体术语时用 Split batch / Backlog）
+
+**Duplicate（重投重复）**：
+同一个 `client_id` 被投递两次的入站报文（游标未落盘、重登清空游标、或 journal 回放与平台重投撞车）。按报文身份丢弃，不按文本相似度判断。
+_Avoid_: 重复消息, 冗余消息
+
+**Origin（来源）**：
+一条消息文本的作者归属，五值：本地输入 / 渠道输入 / 模型回复 / 桥通知 / 未知（`unknown`，compaction 续跑、自动重试等拿不到 claim 的 run）。判定依据是「谁 claim 了这次 run」或「谁产生了这条文本」，**绝不依据文本内容**。
+_Avoid_: 来源前缀, isWechatPrompt, 消息类型
+
+**Presentation（呈现）**：
+给人和模型看的可读标记，形如 `[wechat] ` / `[bridge] ` 的纯文本前缀。只用于呈现，**永不用作来源判定依据**。
+_Avoid_: 前缀判定, 标签识别
+
+**Bridge notice（桥通知）**：
+桥自身产生的中间信息（超时提醒、积压转存、发送失败、连接与会话状态），既非用户输入也非模型回复。呈现为 `[bridge] ` 前缀。
+_Avoid_: 系统消息, 工具消息, 提示
 
 **Remote exemption（远端豁免）**：
 pi 以 `--unattended-confirm` 启动授予许可后，远端通道（微信桥）用 `arm(owner)` 占用的一种模式；

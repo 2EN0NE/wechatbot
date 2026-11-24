@@ -10,4 +10,6 @@
 
 覆盖粒度**仅对话型文本**（`type === "text"` 且 `intent === "message"`）：媒体消息回放依赖 `raw` 里的 CDN 引用（aeskey），崩溃后大概率已过期、download 会失败，且 `raw` 体积大；媒体消息维持现状（崩溃窗口仍可能丢）。skill/prompt 命令展开的 turn 也不纳入——命令由用户主动触发、丢失可重发，且回放需恢复 `expandPromptTemplates` 语义、复杂度不值；native 命令在 handler 内同步回执、无 agent 轮次窗口。回放后重写 journal 只保留未结算的 admitted 记录，防无限增长。
 
+ADR-0015 新增 `buffered` 文本暂存：未归组的报文重连时先重新归组；一个逻辑准入或归档结算记录用 `replaces` 一次结束相应暂存记录。压缩以临时文件加原子替换保留未结算项。持久性保证从暂存或准入写入成功开始，不覆盖 SDK 已推进游标但桥尚未写盘的区间。
+
 为什么不照搬 pi-telegram 的 snapshot + segment + compaction：那是为多实例 bus、follower 转发、精确 settle 设计的 3445 行实现；wechatbot 当前只需单进程、单 owner 的「不丢文本对话」保证，最小可用版足够。

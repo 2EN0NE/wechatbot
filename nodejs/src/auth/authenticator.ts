@@ -43,7 +43,9 @@ export class Authenticator {
     force?: boolean
     baseUrl?: string
     callbacks?: QrLoginCallbacks
+    signal?: AbortSignal
   } = {}): Promise<Credentials> {
+    options.signal?.throwIfAborted()
     const baseUrl = options.baseUrl ?? DEFAULT_BASE_URL
 
     if (!options.force) {
@@ -54,19 +56,21 @@ export class Authenticator {
       }
     }
 
-    return this.qrLogin(baseUrl, options.callbacks)
+    return this.qrLogin(baseUrl, options.callbacks, options.signal)
   }
 
   /**
    * Clear stored credentials and related state.
    */
   async clearAll(): Promise<void> {
-    await Promise.all([
+    const results = await Promise.allSettled([
       this.storage.delete(STORAGE_KEYS.CREDENTIALS),
       this.storage.delete(STORAGE_KEYS.CURSOR),
       this.storage.delete(STORAGE_KEYS.CONTEXT_TOKENS),
       this.storage.delete(STORAGE_KEYS.TYPING_TICKETS),
     ])
+    const failed = results.find((result) => result.status === 'rejected')
+    if (failed) throw failed.reason
     this.logger.info('Cleared all stored credentials and state')
   }
 
@@ -76,7 +80,7 @@ export class Authenticator {
    * - Handles `scaned_but_redirect` for IDC redirect
    * - Limits QR refreshes to MAX_QR_REFRESH_COUNT
    */
-  private async qrLogin(baseUrl: string, callbacks?: QrLoginCallbacks): Promise<Credentials> {
+  private async qrLogin(baseUrl: string, callbacks?: QrLoginCallbacks, signal?: AbortSignal): Promise<Credentials> {
     let qrRefreshCount = 0
 
     // Send known local tokens so the server can answer `binded_redirect`
@@ -91,7 +95,9 @@ export class Authenticator {
       }
 
       this.logger.info(`Requesting QR code... (${qrRefreshCount}/${MAX_QR_REFRESH_COUNT})`)
-      const qr = await this.api.getQrCode(FIXED_QR_BASE_URL, localTokenList)
+      signal?.throwIfAborted()
+      const qr = await this.api.getQrCode(FIXED_QR_BASE_URL, localTokenList, signal)
+      signal?.throwIfAborted()
 
       // Pass QR URL to developer's callback — display is their responsibility
       if (callbacks?.onQrUrl) {
@@ -107,7 +113,9 @@ export class Authenticator {
       let pendingVerifyCode: string | undefined
 
       for (;;) {
-        const status = await this.api.pollQrStatus(currentPollBaseUrl, qr.qrcode, pendingVerifyCode)
+        signal?.throwIfAborted()
+        const status = await this.api.pollQrStatus(currentPollBaseUrl, qr.qrcode, pendingVerifyCode, signal)
+        signal?.throwIfAborted()
 
         if (status.status !== lastStatus) {
           lastStatus = status.status
@@ -153,7 +161,7 @@ export class Authenticator {
         // Pair-code challenge: ask the user for the digits shown in WeChat
         if (status.status === 'need_verifycode') {
           const isRetry = pendingVerifyCode !== undefined
-          pendingVerifyCode = await this.promptVerifyCode(isRetry, callbacks)
+          pendingVerifyCode = await this.promptVerifyCode(isRetry, callbacks, signal)
           continue // Re-poll immediately with the code attached
         }
 
@@ -184,7 +192,7 @@ export class Authenticator {
           } else {
             this.logger.warn('Received scaned_but_redirect but redirect_host is missing')
           }
-          await delay(QR_POLL_INTERVAL_MS)
+          await delay(QR_POLL_INTERVAL_MS, undefined, { signal })
           continue
         }
 
@@ -192,7 +200,7 @@ export class Authenticator {
           break // Outer loop will request a new QR
         }
 
-        await delay(QR_POLL_INTERVAL_MS)
+        await delay(QR_POLL_INTERVAL_MS, undefined, { signal })
       }
     }
   }
@@ -204,6 +212,7 @@ export class Authenticator {
   private async promptVerifyCode(
     isRetry: boolean,
     callbacks?: QrLoginCallbacks,
+    signal?: AbortSignal,
   ): Promise<string> {
     if (callbacks?.onVerifyCode) {
       return callbacks.onVerifyCode(isRetry)
@@ -214,7 +223,7 @@ export class Authenticator {
       : 'Enter the pairing code shown in WeChat on your phone: '
     const rl = createInterface({ input: process.stdin, output: process.stdout })
     try {
-      return (await rl.question(prompt)).trim()
+      return (await rl.question(prompt, { signal })).trim()
     } finally {
       rl.close()
     }

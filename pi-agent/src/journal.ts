@@ -2,13 +2,16 @@
  * 桥接层薄 journal（adr/0011）：文本轮次的持久准入与至少一次回放。
  *
  * 单文件 append-only JSONL。每条文本 turn 两条记录：
- *   - admitted：入队前写（turnId、userId、text、type、contextToken、timestamp）
+ *   - admitted：入队前写（turnId、userId、text、type、contextToken、timestamp、clientIds）
+ *     clientIds 是这条逻辑消息的报文身份（adr/0015）：回放时必须还原，否则平台重投
+ *     与回放撞车时没有去重键可用。
  *   - settled：turn 生命周期终结时写（回复成功 / 中止 / 折叠 / 发送最终失败）
  * 崩溃恢复时回放「有 admitted 无 settled」的记录，重新入队处理。
  *
  * 纯逻辑（parseJournalLine / replayUnsettledFromLines）与 IO 分离，便于单测。
  */
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { appendFile, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 export interface AdmittedEntry {
@@ -19,14 +22,32 @@ export interface AdmittedEntry {
   type: "text";
   contextToken: string;
   timestamp: string;
+  /**
+   * 这条逻辑消息的报文身份（`raw.client_id`，adr/0015）。回放时据此还原去重键——
+   * 缺了它，回放出来的 turn 无法把「平台重投的同一条报文」判成重复。
+   * 旧记录/损坏字段一律解析为空数组（容忍，不编造判据）。
+   */
+  clientIds: string[];
+  /** 报文缓冲记录只在归组期间存在；逻辑 turn 的准入可原子取代它们。 */
+  buffered?: true;
+  replaces?: string[];
 }
 
 export interface SettledEntry {
   kind: "settled";
   turnId: string;
+  replaces?: string[];
 }
 
 export type JournalEntry = AdmittedEntry | SettledEntry;
+
+/** 报文身份数组的容忍解析：非数组/混入非字符串一律丢弃，绝不编造判据。 */
+function parseClientIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(
+    (item): item is string => typeof item === "string" && item !== "",
+  );
+}
 
 /** 逐行解析，容忍损坏行（返回 null，不中断回放）。 */
 export function parseJournalLine(line: string): JournalEntry | null {
@@ -51,10 +72,16 @@ export function parseJournalLine(line: string): JournalEntry | null {
         type: "text",
         contextToken: obj.contextToken,
         timestamp: typeof obj.timestamp === "string" ? obj.timestamp : "",
+        clientIds: parseClientIds(obj.clientIds),
+        ...(obj.buffered === true ? { buffered: true as const } : {}),
+        ...(Array.isArray(obj.replaces) ? { replaces: parseClientIds(obj.replaces) } : {}),
       };
     }
     if (obj.kind === "settled") {
-      return { kind: "settled", turnId: obj.turnId };
+      return {
+        kind: "settled", turnId: obj.turnId,
+        ...(Array.isArray(obj.replaces) ? { replaces: parseClientIds(obj.replaces) } : {}),
+      };
     }
     return null;
   } catch {
@@ -71,6 +98,7 @@ export function replayUnsettledFromLines(lines: string[]): AdmittedEntry[] {
     if (!entry) continue;
     if (entry.kind === "settled") settled.add(entry.turnId);
     else admitted.set(entry.turnId, entry);
+    for (const id of entry.replaces ?? []) settled.add(id);
   }
   return [...admitted.values()].filter((e) => !settled.has(e.turnId));
 }
@@ -80,10 +108,14 @@ export interface Journal {
    * 入队前持久化一条 admitted 记录。失败不抛出，返回是否落盘成功——
    * 调用方据此决定是否记 `journal admitted` 事件（未落盘却打成功日志会让
    * 崩溃回放的入口证据变成假证据，见 adr/0013）。
+   * `clientIds` 可省略（写入时缺字段，读回成空数组）：它是去重键，不是回放的必要条件，
+   * 强制调用方传只会逼出假值。真正的调用点（index.ts 的 admitMessageTurn）都传。
    */
-  admit(entry: Omit<AdmittedEntry, "kind">): Promise<boolean>;
+  admit(
+    entry: Omit<AdmittedEntry, "kind" | "clientIds"> & { clientIds?: string[] },
+  ): Promise<boolean>;
   /** turn 生命周期终结时持久化一条 settled 记录；失败不抛出，返回是否落盘成功。 */
-  settle(turnId: string): Promise<boolean>;
+  settle(turnId: string, replaces?: string[]): Promise<boolean>;
   /** 回放尚未结算的 admitted 记录。 */
   replayUnsettled(): Promise<AdmittedEntry[]>;
   /** 重写文件，只保留未结算的 admitted 记录，防无限增长。 */
@@ -116,7 +148,7 @@ export function createJournal(
   // appendFile/writeFile 不会自建父目录（与 config-store 的 writeJson 不同）；
   // 首次运行且 ~/.pi/agent 尚未创建时，不 mkdir 会让 admit 静默 ENOENT 失效。
   async function ensureDir(): Promise<void> {
-    await mkdir(dirname(path), { recursive: true });
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   }
 
   /** 读取并解析「有 admitted 无 settled」的记录；读取/IO 失败时 throw，由调用方决定回退。 */
@@ -140,7 +172,7 @@ export function createJournal(
           await appendFile(
             path,
             `${JSON.stringify({ ...entry, kind: "admitted" })}\n`,
-            "utf-8",
+            { encoding: "utf-8", mode: 0o600, flush: true },
           );
           return true;
         } catch (e) {
@@ -149,14 +181,14 @@ export function createJournal(
         }
       });
     },
-    async settle(turnId) {
+    async settle(turnId, replaces) {
       return run(async () => {
         try {
           await ensureDir();
           await appendFile(
             path,
-            `${JSON.stringify({ kind: "settled", turnId })}\n`,
-            "utf-8",
+            `${JSON.stringify({ kind: "settled", turnId, replaces })}\n`,
+            { encoding: "utf-8", mode: 0o600, flush: true },
           );
           return true;
         } catch (e) {
@@ -181,11 +213,18 @@ export function createJournal(
         try {
           // 直接读文件再覆盖：读取失败时跳过写盘，绝不因读取错误截断已有记录。
           const unsettled = await readUnsettled();
-          await writeFile(
-            path,
-            unsettled.map((e) => `${JSON.stringify(e)}\n`).join(""),
-            "utf-8",
-          );
+          const tmp = `${path}.${randomUUID()}.tmp`;
+          try {
+            await writeFile(tmp, unsettled.map((e) => `${JSON.stringify(e)}\n`).join(""), {
+              encoding: "utf-8", mode: 0o600, flag: "wx", flush: true,
+            });
+            await rename(tmp, path);
+          } catch (error) {
+            await unlink(tmp).catch((cleanup) => {
+              if (!isMissingFile(cleanup)) throw new AggregateError([error, cleanup]);
+            });
+            throw error;
+          }
         } catch (e) {
           // 首次运行无文件（ENOENT）无需 compact；其他 IO 错误保留原文件。
           if (isMissingFile(e)) return;

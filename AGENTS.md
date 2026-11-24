@@ -34,7 +34,10 @@
 
 ## 测试与可观测
 
-- 单测用 vitest：`cd pi-agent && npm test`；类型检查 `npm run typecheck`。
+- 单测用 vitest：`cd pi-agent && npm test`；类型检查 `npm run typecheck`。验证批次与关停契约时，先构建 `nodejs/`，再在 `pi-agent/` 执行 `npm install --no-save ../nodejs`，避免误测 npm 旧版 SDK。
+- SDK 生命周期集成测试在 `nodejs/tests/client-lifecycle.test.ts`，只替换外部 HTTP 和测试存储时序；桥接回归验证归组、去重与锁释放顺序。关停可查 `bridge stopping — waiting for SDK and inbound work` / `bridge stopped — SDK and inbound work drained`。
 - 测试目录与源码分离（`pi-agent/test/`，tsconfig 已 exclude）。
 - 长程稳定性无法界面 e2e：靠统一状态栏（`updateStatus`，含队列计数）+ SDK 结构化日志观测。改完要能回答「桥现在什么状态、队列堆了几条」。
 - 桥接侧日志复用 SDK 的 `createLogger` + 自定义 `FileTransport`，写到 `~/.pi/logs/wechat_<日期>.log`（**不要写 stderr，会刷 TUI**，见 ADR-0005）；消息文本一律 `textPreviewFor` 脱敏（≤80 字符单行）。
+- 架构不变量有测试兜底（`pi-agent/test/import-graph.test.ts`）：src 内相对 import 不得成环、纯逻辑模块不得依赖带 IO 的模块。新增模块前先看这条。
+- 消息完整性（去重 / 拆包 / 积压）与来源判定的语义见 ADR-0015 / 0016 / 0017；改动这些行为前先读对应的 ADR，它们各自记录了「为什么否决了看起来更自然的那条路」。

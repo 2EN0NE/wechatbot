@@ -37,7 +37,13 @@ import {
 import { Type } from "typebox";
 import qrTerminal from "qrcode-terminal";
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, readFile, stat } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  readFile,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { basename, join } from "node:path";
 import { homedir } from "node:os";
 import {
@@ -46,8 +52,9 @@ import {
   deriveStatus,
   withWechatPrefix,
   foldQueuedTurns,
-  isWechatPrompt,
+  mergeSplitContents,
   systemPromptSuffix,
+  withTimeLine,
   formatTokens,
   textPreviewFor,
   gracefulStop,
@@ -56,6 +63,28 @@ import {
   type WechatTurn,
 } from "./bridge-state.js";
 import { buildPiContent } from "./inbound.js";
+import {
+  acquireBridgeLock,
+  releaseBridgeLock,
+  type BridgeLockHolder,
+  type BridgeLockResult,
+} from "./bridge-lock.js";
+import {
+  createInboundGroups,
+  GROUP_IDLE_WINDOW_MS,
+  type GroupedMessage,
+} from "./message-groups.js";
+import {
+  originLabel,
+  withBridgeNoticePrefix,
+  bridgeNotices,
+  type MessageOrigin,
+} from "./origin.js";
+import { createSeenStore } from "./seen-store.js";
+import {
+  createTimeInjector,
+  formatTimeInjectionLine,
+} from "./time-injection.js";
 import { authorizationState } from "./authorize.js";
 import { createJournal } from "./journal.js";
 import {
@@ -151,6 +180,17 @@ let disarmConfirmGate: (() => void) | undefined;
 // 唯一官方通道是把这个内部命令经 sendUserMessage 派发：pi 会用 runner.createCommandContext()
 // 调它的 handler（agent-session.js `_tryExecuteExtensionCommand`），拿到新鲜命令 ctx。
 const INTERNAL_NEW_COMMAND = "wechat-internal-new";
+let localTransportOwner: symbol | null = null;
+
+/**
+ * 报文身份（adr/0015 的 Duplicate）：取 wire 上的 client_id。
+ * 这是 required 字段（发送方生成的 UUID）；message_id 是可选字段，缺失时不得编造判据。
+ */
+function clientIdOf(msg: IncomingMessage): string {
+  const raw = msg.raw as { client_id?: unknown } | undefined;
+  const value = raw?.client_id;
+  return typeof value === "string" ? value : "";
+}
 
 export default function wechatBridge(pi: ExtensionAPI) {
   let bot: WeChatBot | null = null;
@@ -158,7 +198,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
   let connecting = false;
   const pendingTurns: WechatTurn[] = [];
   let activeTurn: WechatTurn | null = null;
-  let preserveQueuedTurnsAsHistory = false;
+  let queuedHistoryCount = 0;
   let lastEndSummary: AssistantSummary | null = null;
   let currentAbort: (() => void) | undefined;
   let startPromise: Promise<void> | null = null;
@@ -195,14 +235,131 @@ export default function wechatBridge(pi: ExtensionAPI) {
   // 桥侧进程内计数（adr/0013）：/status 展示用，随扩展实例重建归零。
   const metrics = createBridgeMetrics();
 
+  // 重投去重（adr/0015）：键取报文身份 client_id，落盘以便崩溃/重登后仍然有效。
+  // 落盘时机不在这里——见 persistClientIds：只有报文真正处理完才记「已见过」。
+  const seen = createSeenStore(
+    join(getAgentDir(), "wechat-seen.jsonl"),
+    (e) => log.error("seen store error", { error: String(e) }),
+  );
+
+  // 入站归组（adr/0015）：拆包批次合并、离线积压计数。窗口由 scheduleGroupFlush 驱动。
+  const groups = createInboundGroups<IncomingMessage>();
+  let groupTimer: ReturnType<typeof setTimeout> | null = null;
+  // Infinity 表示 SDK 正在交付；结束后从该边界重新计空闲窗口。
+  let groupFlushNotBefore = 0;
   /**
-   * 结算一个 turn：journal 落盘 + 计数 + 结构化日志（adr/0011 / 0013）。
+   * 归组派发进行中暂存的实时消息（见 deliverDeferred）。
+   *
+   * flush 已经把本批条目移出状态机，若让这期间到达的消息走 immediate，就会插到尚未
+   * 派发的积压 / 拆包条目之前，破坏 adr/0015 的「积压在前」。所以派发期间一律先暂存。
+   */
+  const deferredDispatches: Array<{
+    msg: IncomingMessage;
+    intent: CommandIntent;
+    ctx: ExtensionContext;
+  }> = [];
+  /** 正在派发归组批次（含暂存补发）：新普通消息排队，控制命令不受阻。 */
+  let deliveringGroups = false;
+  let stopping: Promise<void> | null = null;
+  let starting: Promise<void> | null = null;
+  let loginAbort: AbortController | null = null;
+  const inboundWork = new Set<Promise<void>>();
+  const bufferedWrites = new Set<Promise<void>>();
+  const bufferedIds = new WeakMap<IncomingMessage, string>();
+  const bufferedByClientId = new Map<string, string>();
+  let transportEpoch = 0;
+  let recoveringSession = false;
+  let finishRecovery: ((restored: boolean) => void) | null = null;
+
+  function trackInbound(work: Promise<void>): Promise<void> {
+    inboundWork.add(work);
+    return work.finally(() => inboundWork.delete(work));
+  }
+
+  // 时间行注入（adr/0016 的呈现层延伸）：同一会话 60 秒内只注入一次。
+  const timeInjector = createTimeInjector({
+    // 时间行拿不到（无效时间戳 / 格式化抛错）不能无声：记一条 warn 再照常发消息。
+    onError: (e) => log.warn("time line unavailable", { error: String(e) }),
+  });
+
+  // 来源判定（adr/0016）：claim 由 pumpTurn 在 sendUserMessage 前打入，
+  // 由 input 关联派发，再由 before_agent_start 确认，不用 activeTurn 预占猜测来源。
+  const CLAIM_TTL_MS = 5_000;
+  let pendingClaim: { turn: WechatTurn; text: string } | null = null;
+  let claimTimer: ReturnType<typeof setTimeout> | null = null;
+  let claimCompactionSignal: AbortSignal | undefined;
+  let pumpTimer: ReturnType<typeof setTimeout> | null = null;
+  let sendingReply = false;
+  let claimedTurn: WechatTurn | null = null;
+  let inboundContext: ExtensionContext | null = null;
+  let startedWechatTurn: WechatTurn | null = null;
+
+  function clearClaim(): void {
+    if (claimTimer) clearTimeout(claimTimer);
+    claimTimer = null;
+    pendingClaim = null;
+    claimCompactionSignal = undefined;
+  }
+  let runOrigin: MessageOrigin = "unknown";
+
+  // 单例锁（adr/0017）：一个 pi 进程最多持有一份微信传输。
+  const storageDir = join(homedir(), ".wechatbot");
+  const bridgeLockPath = join(storageDir, "wechat-bridge.lock");
+  let heldLock: BridgeLockHolder | null = null;
+  const transportOwner = Symbol("wechat transport");
+
+  function releaseLocalTransport(): void {
+    if (localTransportOwner === transportOwner) localTransportOwner = null;
+  }
+
+  /** 取一组报文的去重键（缺失 client_id 的报文不参与，绝不编造判据）。 */
+  function clientIdsOf(messages: IncomingMessage[]): string[] {
+    return messages.map(clientIdOf).filter((clientId) => clientId !== "");
+  }
+
+  /**
+   * 撤销报文身份（幂等）：报文在派发前被丢弃时必须走这里。
+   *
+   * 去重键在 dispatchMessage 里就记进了内存（`remember`），撤销缺位会让「从未处理过、
+   * 只是被丢弃」的报文在同进程重投时被判成重复而静默丢掉——至少一次悄悄降级成至多一次
+   * （adr/0015 / adr/0011）。调用点 = 所有「取出了但没有派发成功」的路径。
+   */
+  function forgetClientIds(messages: ReadonlyArray<IncomingMessage>): void {
+    forgetClientIdList(clientIdsOf([...messages]));
+  }
+
+  /**
+   * 同上的 `client_id` 形态入口：turn 上带的就是这个形态（`WechatTurn.clientIds`），
+   * 丢弃队列里的 turn 时用它撤销，不必再伪造 IncomingMessage。
+   */
+  function forgetClientIdList(clientIds: ReadonlyArray<string>): void {
+    for (const clientId of clientIds) seen.forget(clientId);
+  }
+
+  /**
+   * 把报文身份记成「已处理」（落盘，幂等）。调用点 = 报文生命周期真正终结的地方：
+   * turn 走 settleTurn、命令走 dispatchAdmitted 收尾、积压转存走 transferBacklogToTui。
+   *
+   * 反过来（派发前就落盘）会把「崩溃在派发之前」的报文永久判成重复，
+   * 平台重投本该救回它，却成了静默丢消息（adr/0015 / adr/0011）。
+   */
+  function persistClientIds(clientIds: ReadonlyArray<string>): void {
+    for (const clientId of clientIds) seen.persist(clientId);
+  }
+
+  /**
+   * 结算一个 turn：去重键落盘 + journal 落盘 + 计数 + 结构化日志（adr/0011 / 0013 / 0015）。
+   *
+   * 无 turnId 的 turn（媒体消息、skill / prompt 命令）只做第一件事就返回——它们不进
+   * journal，但这不代表不需要结算：报文身份的落盘点只有这里。
    *
    * 只有真的写进 journal 才记 `journal settled` 与计数——落盘失败已由
    * journal 的 onError 记成 `journal error`，再补一条成功事件会让「这轮
    * 到底结算没有」自相矛盾（adr/0013 把这条日志当作回放验证的证据）。
    */
   async function settleTurn(turn: WechatTurn): Promise<void> {
+    // 报文身份在这里才算「处理完成」（adr/0015）：崩溃在这之前，平台重投仍会被再处理一次。
+    persistClientIds(turn.clientIds ?? []);
     if (!turn.turnId) return;
     if (!(await journal.settle(turn.turnId))) return;
     metrics.settled();
@@ -309,15 +466,13 @@ export default function wechatBridge(pi: ExtensionAPI) {
   // ── Inactivity timeout ───────────────────────────────────────────────
 
   const onInactivityTimeout = () => {
-    const turn = activeTurn;
-    if (!turn) return;
+    const turn = startedWechatTurn;
+    if (!turn || !connected || recoveringSession) return;
     const secs = effectiveTimeoutSeconds(userConfig, projectConfig);
-    const progress = latestPartialText
-      ? `\n\n最新进度：\n${latestPartialText}`
-      : "\n\n（尚未产生输出）";
+    // 通知文案集中在 origin.ts（adr/0016）：调用点只传结构化参数。
     void sendTextReply(
       turn.reply,
-      `pi 处理超过 ${secs} 秒无进展，仍在处理中。${progress}\n\n如需中止，发送 stop（或 esc）。`,
+      bridgeNotices.inactivityTimeout(secs, latestPartialText || null),
     );
     log.info("inactivity timeout notified", {
       userId: turn.reply.userId,
@@ -331,6 +486,10 @@ export default function wechatBridge(pi: ExtensionAPI) {
   function updateStatus(ctx: ExtensionContext): void {
     const theme = ctx.ui.theme;
     const label = theme.fg("accent", "wechat");
+    if (stopping) {
+      ctx.ui.setStatus("wechat", `${label} ${theme.fg("warning", "stopping")}`);
+      return;
+    }
     const status = deriveStatus({
       connected,
       connecting,
@@ -393,10 +552,25 @@ export default function wechatBridge(pi: ExtensionAPI) {
   ): Promise<void> {
     if (!bot) return;
     try {
-      await sendTextReply(turn.reply, `消息处理失败：${error}`);
-    } catch {
-      /* 通知失败静默——不能递归重试 */
+      await sendTextReply(turn.reply, bridgeNotices.sendFailure(error));
+    } catch (cause) {
+      log.warn("wechat failure notice not delivered", {
+        userId: turn.reply.userId,
+        error: String(cause),
+      });
     }
+  }
+
+  async function failUnconfirmedTurn(turn: WechatTurn, reason: "timeout" | "local-input" | "settled"): Promise<void> {
+    clearClaim();
+    activeTurn = null;
+    claimedTurn = null;
+    if (!turn.turnId) forgetClientIdList(turn.clientIds ?? []);
+    const error = "Pi did not start the WeChat turn";
+    if (connected && !recoveringSession) bridgeError = error;
+    metrics.dropped();
+    log.warn("wechat turn start not confirmed", { userId: turn.reply.userId, reason });
+    if (connected && !recoveringSession) await notifySendFailure(turn, error);
   }
 
   async function sendAttachments(turn: WechatTurn): Promise<void> {
@@ -409,7 +583,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
       } catch {
         await bot.reply(
           turn.reply,
-          `[Failed to send file: ${basename(filePath)}]`,
+          bridgeNotices.attachmentFailed(basename(filePath)),
         );
       }
     }
@@ -481,6 +655,8 @@ export default function wechatBridge(pi: ExtensionAPI) {
           ? "Exemption: licensed-idle — WeChat bridge not connected"
           : "Exemption: off — start pi with --unattended-confirm",
     );
+    // 当前 run 归属（adr/0016）：来源靠 claim 判定，不靠 prompt 文本。
+    lines.push(`Origin: ${originLabel(runOrigin)}`);
     const bridge = formatBridgeCounters(metrics.snapshot());
     if (bridge) lines.push(bridge);
     return lines.join("\n");
@@ -512,19 +688,30 @@ export default function wechatBridge(pi: ExtensionAPI) {
   // ── Turn construction ────────────────────────────────────────────────
 
   async function buildWechatTurn(
-    msg: IncomingMessage,
+    messages: IncomingMessage[],
     historyTurns: WechatTurn[] = [],
   ): Promise<WechatTurn> {
-    const rawContent = await buildPiContent(msg, bot!);
+    const contents = await Promise.all(
+      messages.map((m) => buildPiContent(m, bot!)),
+    );
     const folded = foldQueuedTurns(
-      rawContent,
+      mergeSplitContents(contents),
       historyTurns.map((t) => t.content),
     );
-    const content = withWechatPrefix(folded);
+    const prefixed = withWechatPrefix(folded);
+    const reply = messages[messages.length - 1]!;
+    // 时间行取报文自身的平台时间：积压消息因此显示「几小时前」而不是「现在」。
+    const timeLine = timeInjector.resolveLine(
+      reply.userId,
+      new Date(reply.timestamp),
+      new Date(),
+    );
     return {
-      reply: msg,
-      content,
+      reply,
+      content: withTimeLine(prefixed, timeLine),
       queuedAttachments: [],
+      // 拆包批次带多个：整批作为一条逻辑消息结算（adr/0015）。
+      clientIds: clientIdsOf(messages),
     };
   }
 
@@ -534,6 +721,18 @@ export default function wechatBridge(pi: ExtensionAPI) {
   // Keep exactly one turn in flight; agent_settled advances the queue.
 
   async function pumpTurn(): Promise<void> {
+    if (!connected || recoveringSession || activeTurn || sendingReply || queuedHistoryCount || !pendingTurns.length) return;
+    if (!inboundContext?.isIdle()) {
+      if (!pumpTimer) {
+        pumpTimer = setTimeout(() => {
+          pumpTimer = null;
+          if (connected) void trackInbound(pumpTurn()).catch((error) => log.error("wechat queue dispatch failed", { error: String(error) }));
+        }, 300);
+      }
+      return;
+    }
+    if (pumpTimer) clearTimeout(pumpTimer);
+    pumpTimer = null;
     const turn = pendingTurns.shift();
     if (!turn) return;
     noteQueueDepth();
@@ -541,6 +740,21 @@ export default function wechatBridge(pi: ExtensionAPI) {
 
     for (let attempt = 1; attempt <= MAX_SEND_ATTEMPTS; attempt++) {
       try {
+        // 认领这次 run（adr/0016）：来源判定靠 claim，不靠 prompt 文本。
+        pendingClaim = { turn, text: typeof turn.content === "string" ? turn.content : turn.content.filter((part) => part.type === "text").map((part) => part.text).join("\n") };
+        const checkStart = () => {
+          if (activeTurn !== turn || startedWechatTurn === turn) return;
+          // pi 已发出匹配 input 且正在启动（例如启动前压缩）：不能把正在执行的工作当成丢失。
+          const compacting = claimCompactionSignal && !claimCompactionSignal.aborted;
+          if (claimedTurn === turn && (compacting || (inboundContext && !inboundContext.isIdle()))) {
+            claimTimer = setTimeout(checkStart, CLAIM_TTL_MS);
+            return;
+          }
+          void trackInbound(failUnconfirmedTurn(turn, "timeout").then(() => pumpTurn()))
+            .catch((error) => log.error("wechat queue dispatch failed", { error: String(error) }));
+          if (connected && inboundContext) updateStatus(inboundContext);
+        };
+        claimTimer = setTimeout(checkStart, CLAIM_TTL_MS);
         await pi.sendUserMessage(turn.content, {
           deliverAs: "followUp",
           ...(turn.expandPromptTemplates
@@ -559,12 +773,20 @@ export default function wechatBridge(pi: ExtensionAPI) {
             delayMs,
             error,
           });
+          // 这次 attempt 没走通（多半连 input 事件都没发出来）：claim 立刻撤掉再重试。
+          // 留到重试 sleep 之后，这段窗口里的一次本地输入会消费掉它、被误判成
+          // channel-input（adr/0016）。
+          clearClaim();
           await sleep(delayMs);
+          if (!connected || recoveringSession || activeTurn !== turn) return;
           continue;
         }
         // 最终失败：丢弃该 turn（不再 unshift 否则会无限重试同一条），
         // 通知微信用户并置错误状态。写 settled 标记生命周期终结（adr/0011）。
         activeTurn = null;
+        // 这次 sendUserMessage 没有走通（多半连 input 事件都没发出来）：claim 必须撤掉，
+        // 否则残留到 TTL 之后会把随后的本地输入误判成 channel-input（adr/0016）。
+        clearClaim();
         bridgeError = error;
         await settleTurn(turn);
         metrics.dropped();
@@ -584,6 +806,14 @@ export default function wechatBridge(pi: ExtensionAPI) {
   async function replayJournalTurns(): Promise<void> {
     const entries = await journal.replayUnsettled();
     for (const entry of entries) {
+      for (const clientId of entry.clientIds) seen.remember(clientId);
+    }
+    for (const entry of entries) {
+      if (!connected) break;
+      if (entry.buffered && entry.clientIds.length && entry.clientIds.every((id) => seen.isPersisted(id))) {
+        await journal.settle(entry.turnId);
+        continue;
+      }
       const msg: IncomingMessage = {
         userId: entry.userId,
         text: entry.text,
@@ -597,8 +827,21 @@ export default function wechatBridge(pi: ExtensionAPI) {
         raw: {} as unknown as IncomingMessage["raw"],
         _contextToken: entry.contextToken,
       };
-      const turn = await buildWechatTurn(msg);
+      if (entry.buffered) {
+        const clientId = entry.clientIds[0];
+        if (clientId) msg.raw = { client_id: clientId } as IncomingMessage["raw"];
+        bufferedIds.set(msg, entry.turnId);
+        if (clientId) bufferedByClientId.set(clientId, entry.turnId);
+        const now = Date.now();
+        const result = groups.admit(msg, {
+          platformTimeMs: msg.timestamp.getTime(), textLength: msg.text.length, isCommand: false,
+        }, now);
+        if (result.kind === "immediate") await admitMessageTurn([msg], inboundContext!);
+        continue;
+      }
+      const turn = await buildWechatTurn([msg]);
       turn.turnId = entry.turnId;
+      turn.clientIds = entry.clientIds;
       pendingTurns.push(turn);
       noteQueueDepth();
       metrics.replayed();
@@ -607,10 +850,8 @@ export default function wechatBridge(pi: ExtensionAPI) {
         userId: entry.userId,
       });
     }
+    if (inboundContext) scheduleGroupFlush(inboundContext);
     await journal.compact();
-    if (activeTurn === null && pendingTurns.length > 0) {
-      await pumpTurn();
-    }
   }
 
   // ── Native command handlers ──────────────────────────────────────────
@@ -688,9 +929,8 @@ export default function wechatBridge(pi: ExtensionAPI) {
     switch (id) {
       case "stop": {
         if (currentAbort) {
-          if (pendingTurns.length > 0) {
-            preserveQueuedTurnsAsHistory = true;
-          }
+          // 只标记此刻已入队的 Turn；归组中的报文和尚未到达的 Turn 不属于历史。
+          queuedHistoryCount = pendingTurns.length;
           currentAbort();
           updateStatus(ctx);
           await sendTextReply(msg, "Aborted current turn.");
@@ -798,7 +1038,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
         });
         await sendTextReply(
           msg,
-          "Starting a new session — the bridge will reconnect automatically…",
+          bridgeNotices.newSessionStarting(),
         );
         try {
           // pi.sendUserMessage() 返回 void（发后不管），替换完成时机不可知；
@@ -826,38 +1066,49 @@ export default function wechatBridge(pi: ExtensionAPI) {
 
   // ── Plugin command passthrough ───────────────────────────────────────
 
+  /**
+   * 命令穿透（adr/0007）。返回值说明这条消息的生命周期是否已经终结：
+   *  - `"done"`：已当场处理完（回执已发），调用方可以落去重标记；
+   *  - `"submitted"`：仅提交给 pi，保留内存去重，不能落盘；
+   *  - `"turn-queued"`：已展开成 turn 压进队列，报文身份交给 settleTurn 收尾
+   *    （adr/0015：派发前落盘会把崩溃后本该重投救回的消息判成重复）。
+   */
   async function handlePluginCommand(
     intent: Extract<CommandIntent, { kind: "plugin" }>,
     msg: IncomingMessage,
     ctx: ExtensionContext,
-  ): Promise<void> {
+  ): Promise<"done" | "submitted" | "turn-queued"> {
     if (!enabledFor(intent.name, false)) {
       await sendTextReply(
         msg,
         `命令 /${intent.name} 未在微信端启用（用 /wechat-setting 配置）。`,
       );
-      return;
+      return "done";
     }
 
     if (intent.source === "extension") {
       // 扩展命令：执行其 handler，输出走 ctx.ui / pi.sendMessage，回不到微信。
-      // sendUserMessage 返回 Promise，分发失败是异步的——只有 await 后才能观察、
-      // 并把失败转成边界安全的微信回执；否则 rejection 会变成未处理拒绝。
+      // pi 只接收提交，不提供执行结果。同步拒绝允许重投；提交后即使回执失败，也不能再执行一次。
       try {
-        await pi.sendUserMessage(intent.raw, { expandPromptTemplates: true });
+        pi.sendUserMessage(intent.raw, { expandPromptTemplates: true });
       } catch (e) {
+        forgetClientIds([msg]);
         await sendTextReply(
           msg,
-          `扩展命令执行失败：${e instanceof Error ? e.message : String(e)}`,
+          `扩展命令提交失败：${e instanceof Error ? e.message : String(e)}`,
         );
-        return;
+        return "submitted";
       }
-      await sendTextReply(
-        msg,
-        `已触发扩展命令 /${intent.name}。其输出在 pi 终端，可能不会回传微信。`,
-      );
-      updateStatus(ctx);
-      return;
+      log.info("extension command submitted — completion unconfirmed", { command: intent.name, userId: msg.userId });
+      try {
+        await sendTextReply(
+          msg,
+          `已提交扩展命令 /${intent.name}，未确认执行结果。请在 pi 终端查看输出。`,
+        );
+      } catch (e) {
+        log.warn("extension command submission notice failed", { command: intent.name, error: String(e) });
+      }
+      return "submitted";
     }
 
     // skill / prompt：展开成普通 turn，回复自然回微信。入队与普通消息一致。
@@ -868,6 +1119,9 @@ export default function wechatBridge(pi: ExtensionAPI) {
       content: intent.raw,
       queuedAttachments: [],
       expandPromptTemplates: true,
+      // 报文身份随 turn 走、由 settleTurn 落盘（adr/0015）：命令本身虽然"处理完"了，
+      // 但这条消息真正变成回复还在后面，此刻落盘会丢掉崩溃后本该被重投救回的那条。
+      clientIds: clientIdsOf([msg]),
     };
     pendingTurns.push(turn);
     noteQueueDepth();
@@ -882,6 +1136,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
       await pumpTurn();
     }
     updateStatus(ctx);
+    return "turn-queued";
   }
 
   // ── Message dispatch (command interception + queue) ──────────────────
@@ -890,7 +1145,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
     msg: IncomingMessage,
     ctx: ExtensionContext,
   ): Promise<void> {
-    if (!bot || !connected) {
+    if (!bot || !connected || recoveringSession) {
       log.warn("message dropped — bridge not connected", {
         userId: msg.userId,
         type: msg.type,
@@ -920,21 +1175,80 @@ export default function wechatBridge(pi: ExtensionAPI) {
 
     const intent = classifyCommand(msg.text ?? "", pluginSources);
 
-    // 每次（重）连接后，该用户首条消息回发一次 /help 欢迎语；若首条消息本身就是
-    // /help，则直接交给下方处理，避免连发两份（adr/0009）。
-    if (!welcomedUsers.has(msg.userId)) {
-      welcomedUsers.add(msg.userId);
-      if (!(intent.kind === "native" && intent.id === "help")) {
-        try {
-          await sendTextReply(msg, helpText());
-        } catch (e) {
-          log.warn("welcome message failed", {
-            userId: msg.userId,
-            error: String(e),
-          });
-        }
+    // 重投去重（adr/0015）：键取报文身份 client_id。放在归组之前——重投的报文既不该
+    // 进拆包缓冲，也不该进积压计数。
+    const clientId = clientIdOf(msg);
+    if (clientId) {
+      if (seen.has(clientId)) {
+        log.warn("message dropped — duplicate", {
+          userId: msg.userId,
+          clientId,
+          preview: textPreviewFor({ text: msg.text, type: msg.type }),
+        });
+        return;
       }
+      // 只记内存：同进程内的重投立刻被拦，落盘留到报文真正处理完（persistClientIds）。
+      // 提前落盘会让「崩溃/关闭丢弃在派发前」的报文被重投当成重复丢掉（adr/0015）。
+      seen.remember(clientId);
     }
+
+    // 入站归组（adr/0015）：控制命令不受缓冲阻塞；拆包/积压由 flushGroups 统一派发。
+    const decision = groups.admit(
+      msg,
+      {
+        platformTimeMs: msg.timestamp.getTime(),
+        textLength: msg.type === "text" ? (msg.text ?? "").length : 0,
+        isCommand: intent.kind !== "message",
+      },
+      Date.now(),
+    );
+    if (decision.kind === "held") {
+      await persistBufferedText(msg);
+      if (!connected || recoveringSession) return;
+      log.info("inbound message buffered", {
+        userId: msg.userId,
+        ...groups.snapshot(),
+      });
+      scheduleGroupFlush(ctx);
+      return;
+    }
+
+    // 归组派发进行中：本批尚未派发的条目已经移出状态机，此刻立即派发会插到它们前面。
+    // 先按到达顺序暂存，等本批收尾后由 deliverDeferred 补发（adr/0015 的保序要求）。
+    if (deliveringGroups && intent.kind === "message") {
+      deferredDispatches.push({ msg, intent, ctx });
+      await persistBufferedText(msg);
+      log.debug("dispatch deferred — group batch in flight", {
+        userId: msg.userId,
+        pending: deferredDispatches.length,
+      });
+      return;
+    }
+
+    try {
+      await dispatchAdmitted(msg, intent, ctx);
+    } catch (e) {
+      // 报文已从派发入口取出但没走通（媒体下载抛错、回复失败等）：撤销去重键，
+      // 让平台重投还能救回；否则它会被判成重复而彻底消失（adr/0015）。
+      forgetClientIds([msg]);
+      log.error("dispatch failed — message lost", {
+        userId: msg.userId,
+        error: String(e),
+      });
+    }
+  }
+
+  /**
+   * 已准入消息的派发：欢迎语 + 命令路由 + 普通 turn 入队。
+   * 与 dispatchMessage 分开，是因为归组收束后的积压/拆包批次要绕过鉴权、去重与归组，
+   * 直接落到「入队」这一步。
+   */
+  async function dispatchAdmitted(
+    msg: IncomingMessage,
+    intent: CommandIntent,
+    ctx: ExtensionContext,
+  ): Promise<void> {
+    await sendWelcomeIfNeeded(msg, intent);
 
     log.info(
       intent.kind === "message"
@@ -951,55 +1265,154 @@ export default function wechatBridge(pi: ExtensionAPI) {
       // /new 派发后会话随时会被替换、旧 ctx 随即 invalidate（pi 1.4 dispose →
       // runner.invalidate），而替换完成时机不可观测（sendUserMessage 是发后不管）。
       // 因此由返回值告知「ctx 已不可再用」，直接退出，别再用 stale ctx 刷状态。
-      if (await handleNativeCommand(intent.id, msg, ctx)) return;
+      const handled = await handleNativeCommand(intent.id, msg, ctx);
+      // 命令不进 journal，所以它的报文身份在这里收尾（turn 由 settleTurn 收尾）。
+      persistClientIds(clientIdsOf([msg]));
+      if (handled) return;
       updateStatus(ctx);
       return;
     }
     if (intent.kind === "plugin") {
-      await handlePluginCommand(intent, msg, ctx);
+      const outcome = await handlePluginCommand(intent, msg, ctx);
+      // skill / prompt 已展开成 turn：报文身份随 turn 走，由 settleTurn 落盘（adr/0015）。
+      if (outcome === "done") persistClientIds(clientIdsOf([msg]));
       return;
     }
 
+    await admitMessageTurn([msg], ctx);
+  }
+
+  /** 每次（重）连接后该用户首条消息回发一次 /help；首条本身就是 /help 时不重复（adr/0009）。 */
+  async function sendWelcomeIfNeeded(
+    msg: IncomingMessage,
+    intent: CommandIntent,
+  ): Promise<void> {
+    if (welcomedUsers.has(msg.userId)) return;
+    welcomedUsers.add(msg.userId);
+    if (intent.kind === "native" && intent.id === "help") return;
+    try {
+      // 欢迎语是「用户没问就来的」→ 带 [bridge] 前缀（adr/0016）。
+      await sendTextReply(msg, withBridgeNoticePrefix(helpText()));
+    } catch (e) {
+      log.warn("welcome message failed", {
+        userId: msg.userId,
+        error: String(e),
+      });
+    }
+  }
+
+  /** 游标可能已经推进；先记录还没归组的正文，成功准入后在同一条记录里替换。 */
+  async function persistBufferedText(msg: IncomingMessage): Promise<void> {
+    if (msg.type !== "text") return;
+    const clientId = clientIdOf(msg);
+    const existing = bufferedByClientId.get(clientId);
+    if (existing) {
+      bufferedIds.set(msg, existing);
+      return;
+    }
+    const turnId = randomUUID();
+    const work = journal.admit({
+      turnId, userId: msg.userId, text: msg.text ?? "", type: "text",
+      contextToken: msg._contextToken,
+      timestamp: Number.isFinite(msg.timestamp.getTime()) ? msg.timestamp.toISOString() : "",
+      clientIds: clientIdsOf([msg]), buffered: true,
+    }).then((saved) => {
+      if (saved) {
+        bufferedIds.set(msg, turnId);
+        if (clientId) bufferedByClientId.set(clientId, turnId);
+      }
+    });
+    bufferedWrites.add(work);
+    try {
+      await work;
+    } finally {
+      bufferedWrites.delete(work);
+    }
+  }
+
+  function bufferedRecords(messages: IncomingMessage[]): string[] {
+    return messages.flatMap((msg) => {
+      const id = bufferedIds.get(msg) ?? bufferedByClientId.get(clientIdOf(msg));
+      return id ? [id] : [];
+    });
+  }
+
+  /** 把一条或多条报文作为**一个** turn 入队（拆包批次的 messages 长度 > 1）。 */
+  async function admitMessageTurn(
+    messages: IncomingMessage[],
+    ctx: ExtensionContext,
+  ): Promise<void> {
+    const reply = messages[messages.length - 1]!;
+
     // Fold any backlog left by a "stop" into this message, then enqueue and
     // send immediately if nothing is in flight.
-    const historyTurns = preserveQueuedTurnsAsHistory
-      ? pendingTurns.splice(0)
-      : [];
-    preserveQueuedTurnsAsHistory = false;
-    noteQueueDepth();
-
-    // 被折叠的积压 turn 生命周期终结：写 settled，避免崩溃回放重复处理（adr/0011）。
-    for (const folded of historyTurns) {
-      await settleTurn(folded);
-    }
-
     // 文本消息先持久准入（admitted）再入队；journal 写失败不阻断（尽力而为）。
-    const turn = await buildWechatTurn(msg, historyTurns);
-    if (msg.type === "text") {
-      turn.turnId = randomUUID();
+    // 拆包批次整批作为**一条** journal 记录：回放时它必须还原成同一个 turn。
+    const epoch = transportEpoch;
+    const checkConnection = () => {
+      if (!connected || recoveringSession || epoch !== transportEpoch) throw new Error("WeChat connection changed");
+    };
+    checkConnection();
+    const historyTurns = pendingTurns.splice(0, queuedHistoryCount);
+    queuedHistoryCount = 0;
+    noteQueueDepth();
+    let turn: WechatTurn;
+    try {
+      turn = await buildWechatTurn(messages, historyTurns);
+      checkConnection();
+    } catch (error) {
+      pendingTurns.unshift(...historyTurns);
+      queuedHistoryCount += historyTurns.length;
+      noteQueueDepth();
+      throw error;
+    }
+    const replaces = bufferedRecords(messages);
+    if (messages.every((m) => m.type === "text")) {
+      const turnId = randomUUID();
       const persisted = await journal.admit({
-        turnId: turn.turnId,
-        userId: msg.userId,
-        text: msg.text,
+        turnId,
+        userId: reply.userId,
+        // 拆包片段是同一条消息被按长度连续切开的，拼回去不该插入分隔符（adr/0015）。
+        text: messages.map((m) => m.text ?? "").join(""),
         type: "text",
-        contextToken: msg._contextToken,
-        timestamp: msg.timestamp.toISOString(),
+        contextToken: reply._contextToken,
+        timestamp: Number.isFinite(reply.timestamp.getTime()) ? reply.timestamp.toISOString() : "",
+        ...(replaces.length ? { replaces } : {}),
+        // 回放要靠它还原去重键，否则平台重投与回放撞车时会重复回复（adr/0015）。
+        clientIds: clientIdsOf(messages),
       });
       // 未落盘就不打成功事件、不计数：失败由 onError 的 `journal error` 上报。
+      if (!persisted && replaces.length) {
+        pendingTurns.unshift(...historyTurns);
+        queuedHistoryCount += historyTurns.length;
+        noteQueueDepth();
+        throw new Error("Could not promote buffered WeChat packets");
+      }
       if (persisted) {
+        turn.turnId = turnId;
+        for (const id of turn.clientIds ?? []) bufferedByClientId.delete(id);
         metrics.admitted();
         log.info("journal admitted", {
           turnId: turn.turnId,
-          userId: msg.userId,
+          userId: reply.userId,
           depth: pendingTurns.length,
         });
       }
     }
+    try {
+      checkConnection();
+    } catch (error) {
+      // historyTurns 已从队列摘出，关停不会再替它们撤销内存预占。
+      for (const folded of historyTurns) forgetClientIdList(folded.clientIds ?? []);
+      throw error;
+    }
+    // 确认新 turn 可以入队后才结束被折叠的历史，避免构造失败时提前去重。
     pendingTurns.push(turn);
+    for (const folded of historyTurns) await settleTurn(folded);
     noteQueueDepth();
 
     try {
-      await bot.sendTyping(msg.userId);
+      await bot!.sendTyping(reply.userId);
     } catch {
       /* non-fatal */
     }
@@ -1012,11 +1425,311 @@ export default function wechatBridge(pi: ExtensionAPI) {
     updateStatus(ctx);
   }
 
+  // ── 归组窗口驱动（adr/0015） ──────────────────────────────────────────
+
+  /** 按状态机给出的最近截止点重新布一个定时器；没有待收束内容就撤掉。 */
+  function scheduleGroupFlush(ctx: ExtensionContext): void {
+    const deadline = groups.nextDeadlineMs();
+    if (groupTimer !== null) {
+      clearTimeout(groupTimer);
+      groupTimer = null;
+    }
+    if (deadline === undefined || groupFlushNotBefore === Infinity) return;
+    groupTimer = setTimeout(() => {
+      groupTimer = null;
+      // 定时器回调没有 await 它的地方：吞掉 rejection 并记日志，别让它变成未处理拒绝。
+      void trackInbound(flushGroups(ctx)).catch((e) =>
+        log.error("group flush failed", { error: String(e) }),
+      );
+    }, Math.max(0, Math.max(deadline, groupFlushNotBefore) - Date.now()));
+  }
+
+  /**
+   * 桥已断开时丢弃归组缓冲并留痕（adr/0015）。
+   *
+   * 归组窗口可能在断开边界之后才到期：shutdownBot 能清掉尚未触发的定时器，但取消不了
+   * 已经在 await 中的这一轮 flush（转存要写盘 + 发微信通知）。而派发路径依赖 bot 非空
+   * （见 admitMessageTurn 里的 bot!），所以宁可在这里明确丢弃
+   * 并留痕，也不要半路以 TypeError 的形式丢——那会变成「消息消失」且日志不说人话。
+   */
+  function dropBufferedIfDisconnected(
+    reason: string,
+    pendingPackets = 0,
+  ): boolean {
+    if (bot && connected && !recoveringSession) return false;
+    const buffered = groups.snapshot();
+    // 缓冲里的报文尚未派发：连同去重键一起丢弃，否则平台重投会被判成重复（adr/0015）。
+    forgetClientIds(groups.drainPending().flatMap((group) => group.messages));
+    log.warn("inbound buffer dropped — bridge not connected", {
+      reason,
+      pendingPackets,
+      ...buffered,
+    });
+    return true;
+  }
+
+  async function flushGroups(ctx: ExtensionContext): Promise<void> {
+    // 重入保护：上一轮还在派发（含暂存补发）时，这一轮只可能是刚布下的定时器到期
+    // （派发期间新报文进了缓冲，又调了一次 scheduleGroupFlush）。此刻如果再 flush 一次，
+    // 就会把第二批插进上一批半途，顺序照样乱；交给上一轮的收尾统一调度即可。
+    if (deliveringGroups || groupFlushNotBefore === Infinity || recoveringSession) return;
+    if (dropBufferedIfDisconnected("flush")) return;
+    // 从这里开始到 deliverDeferred 结束，新到的消息一律暂存（见 dispatchMessage）：
+    // 本批条目已经移出状态机，插队就会破坏「积压在前」的顺序（adr/0015）。
+    deliveringGroups = true;
+    try {
+      await Promise.all(bufferedWrites);
+      if (dropBufferedIfDisconnected("flush-before-dispatch")) return;
+      if (Date.now() < groupFlushNotBefore) return;
+      const { dispatch, overflow } = groups.flush(Date.now());
+      if (overflow.length > 0) {
+        // 转存本身失败（归档写盘或微信通知）不该牵连下面的 dispatch。
+        try {
+          await transferBacklogToTui(overflow);
+        } catch (e) {
+          log.error("backlog transfer failed", { error: String(e) });
+        }
+      }
+      // 转存期间可能已经断开（写盘 + 微信通知都要时间）：这批已从 groups 取出的逻辑消息
+      // 同样不能再派发，丢弃必须留痕。
+      const pendingPackets = dispatch.reduce((n, g) => n + g.messages.length, 0);
+      if (dropBufferedIfDisconnected("flush-after-transfer", pendingPackets)) {
+        // dropBufferedIfDisconnected 只撤得掉仍在状态机里的缓冲；这批已被 flush 取出，
+        // 去重键必须在这里一并撤销，否则同进程重连后平台重投会被判成重复而静默丢掉
+        // （adr/0015：撤销去重键是「报文未处理」的唯一补偿手段）。
+        forgetClientIds(dispatch.flatMap((group) => group.messages));
+        return;
+      }
+      // 逐条隔离：一条失败（例如某个媒体下载抛错）不能让同批剩余的逻辑消息一起消失
+      // ——它们已经被 groups.flush() 取出，失败即无处可回。
+      for (const grouped of dispatch) {
+        if (!connected || recoveringSession) {
+          forgetClientIds(grouped.messages);
+          continue;
+        }
+        try {
+          await deliverGrouped(grouped, ctx);
+        } catch (e) {
+          // 派发失败 = 这条逻辑消息无处可去（已从 groups 取出、未进 journal）：撤销去重键，
+          // 让平台重投还能救回（adr/0015）。
+          forgetClientIds(grouped.messages);
+          log.error("grouped dispatch failed — message lost", {
+            userId: grouped.messages[0]?.userId,
+            packets: grouped.messages.length,
+            error: String(e),
+          });
+        }
+      }
+    } finally {
+      // 补发期间 deliveringGroups 仍为 true：这期间新到的消息继续进同一队列，
+      // 顺序不会被打成两截。
+      try {
+        await deliverDeferred();
+      } finally {
+        deliveringGroups = false;
+        if (connected && !recoveringSession) scheduleGroupFlush(ctx);
+      }
+    }
+  }
+
+  /**
+   * 补发「归组派发进行中」暂存的实时消息（dispatchMessage 的暂存分支）。
+   *
+   * 逐条隔离 + 失败撤销去重键：与批次派发同样的理由——这些报文已经被取走，
+   * 失败即无处可回，撤销去重键是平台重投唯一能救回它们的前提（adr/0015）。
+   */
+  async function deliverDeferred(): Promise<void> {
+    while (deferredDispatches.length > 0) {
+      if (!bot || !connected || recoveringSession) {
+        // 派发期间断开：暂存队列里的报文同样不能再派发，撤销去重键 + 留痕。
+        const dropped = deferredDispatches.splice(0).map((d) => d.msg);
+        forgetClientIds(dropped);
+        log.warn("deferred dispatches dropped — bridge not connected", {
+          pendingPackets: dropped.length,
+        });
+        return;
+      }
+      await Promise.all(bufferedWrites);
+      if (!connected || recoveringSession) continue;
+      const next = deferredDispatches.shift()!;
+      try {
+        await dispatchAdmitted(next.msg, next.intent, next.ctx);
+      } catch (e) {
+        forgetClientIds([next.msg]);
+        log.error("deferred dispatch failed — message lost", {
+          userId: next.msg.userId,
+          error: String(e),
+        });
+      }
+    }
+  }
+
+  /** 一条逻辑消息的派发：单条走原路，拆包批次合并成一个 turn、一次回复。 */
+  async function deliverGrouped(
+    grouped: GroupedMessage<IncomingMessage>,
+    ctx: ExtensionContext,
+  ): Promise<void> {
+    const messages = grouped.messages;
+    const last = messages[messages.length - 1];
+    if (!last) return;
+    const intent = classifyCommand(last.text ?? "", pluginSources);
+    if (messages.length > 1) {
+      // 拆包批次：一条逻辑消息 = 一个 turn = 一次回复（adr/0015 的不变量）。
+      log.info("split batch merged", {
+        userId: last.userId,
+        chunks: messages.length,
+        chars: messages.reduce((n, m) => n + (m.text?.length ?? 0), 0),
+      });
+      await sendWelcomeIfNeeded(last, intent);
+      await admitMessageTurn(messages, ctx);
+      return;
+    }
+    await dispatchAdmitted(last, intent, ctx);
+  }
+
+  /**
+   * 积压超过上限：整批转存到 pi TUI，微信侧只推一条通知，不逐条回复。
+   *
+   * 这是「回复数 = 逻辑消息数」的例外（adr/0015）。归档成功才结算暂存报文。
+   */
+  async function transferBacklogToTui(
+    items: GroupedMessage<IncomingMessage>[],
+  ): Promise<void> {
+    const messages = items.flatMap((g) => g.messages);
+    const last = messages[messages.length - 1];
+    if (!last) return;
+    const oldestAgeSeconds = Math.max(
+      0,
+      ...items.map((g) => (Date.now() - g.platformTimeMs) / 1000),
+    );
+    // 上限判据是**逻辑消息**数，所以文案也用同一个口径；报文条数单独说明
+    // （一条被拆包的长文会占多个报文，混用会让「25 条超过 20 条上限」自相矛盾）。
+    const logicalCount = items.length;
+    const packetCount = messages.length;
+
+    // 文字内容落盘、TUI 只放摘要：既守住「不丢消息」，也不让 25×6000 字塞爆上下文。
+    // 媒体（图片 / 语音 / 文件 / 视频）不下载、不入档——归档里只有占位文本，文案必须说清楚。
+    // 文案本身只在 origin.ts 里有一份（adr/0016），这里只准备结构化参数。
+    const archivePath = join(getAgentDir(), `wechat-backlog-${Date.now()}-${randomUUID()}.json`);
+    try {
+      await mkdir(getAgentDir(), { recursive: true });
+      await writeFile(
+        archivePath,
+        `${JSON.stringify(
+          {
+            count: logicalCount,
+            packetCount,
+            oldestAgeSeconds: Math.round(oldestAgeSeconds),
+            transferredAt: new Date().toISOString(),
+            messages: messages.map((m) => ({
+              userId: m.userId,
+              type: m.type,
+              timestamp: m.timestamp.toJSON(),
+              text: m.text,
+            })),
+          },
+          null,
+          2,
+        )}\n`,
+        { encoding: "utf-8", mode: 0o600, flag: "wx", flush: true },
+      );
+    } catch (e) {
+      forgetClientIds(messages);
+      bridgeError = "WeChat backlog archive failed";
+      log.error("backlog archive write failed", { error: String(e), count: logicalCount, packets: packetCount });
+      if (connected && !recoveringSession) await sendTextReply(last, bridgeNotices.backlogArchiveFailed(logicalCount));
+      return;
+    }
+    const records = bufferedRecords(messages);
+    if (records.length && !(await journal.settle(randomUUID(), records))) {
+      bridgeError = "WeChat backlog archive settlement failed";
+      log.error("backlog archive settlement failed", { archivePath, count: logicalCount });
+    } else {
+      for (const id of clientIdsOf(messages)) bufferedByClientId.delete(id);
+    }
+    persistClientIds(clientIdsOf(messages));
+    log.warn("backlog overflow — archived", { count: logicalCount, packets: packetCount, archivePath });
+    if (!connected || recoveringSession) return;
+
+    const digest = messages
+      .map(
+        (m, i) =>
+          `${i + 1}. [${formatTimeInjectionLine(m.timestamp)}] ${textPreviewFor(
+            { text: m.text, type: m.type },
+          )}`,
+      )
+      .join("\n");
+
+    try {
+      pi.sendMessage({
+        customType: "wechat-backlog",
+        display: true,
+        content: bridgeNotices.backlogTransferredToTui({
+          count: logicalCount,
+          packetCount,
+          limit: groups.maxBacklogTurns,
+          oldestAgeSeconds,
+          archivePath,
+          digest,
+        }),
+        details: {
+          count: logicalCount,
+          packets: packetCount,
+          oldestAgeSeconds: Math.round(oldestAgeSeconds),
+        },
+      }, { triggerTurn: false });
+    } catch (e) {
+      log.error("backlog TUI dispatch rejected", { error: String(e), archivePath });
+    }
+
+    await sendTextReply(
+      last,
+      bridgeNotices.backlogOverflow(
+        logicalCount,
+        oldestAgeSeconds,
+        groups.maxBacklogTurns,
+        packetCount,
+      ),
+    );
+
+  }
+
   // ── Lifecycle events ─────────────────────────────────────────────────
 
+  // 来源判定（adr/0016）：input 事件是唯一拿得到「谁在派发」的时机。source 恒为
+  // "extension"（pi.sendUserMessage 硬编码），所以「是我们」必须靠 claim 认出来。
+  pi.on("input", async (event) => {
+    const claim = pendingClaim;
+    const claimed = event.source === "extension" && claim?.text === event.text;
+    if (claimed && claim) {
+      claimedTurn = claim.turn;
+      pendingClaim = null;
+    } else if (event.source === "interactive" && activeTurn && !startedWechatTurn) {
+      // 先撤销归属，但不让微信网络请求阻塞 TUI 输入。
+      void trackInbound(failUnconfirmedTurn(activeTurn, "local-input"));
+    }
+    runOrigin = claimed
+      ? "channel-input"
+      : event.source === "interactive"
+        ? "local-input"
+        : "unknown";
+  });
+
+  // 部分 pi 版本的 isIdle 不含启动前压缩，不能只靠忙闲判断。
+  pi.on("session_before_compact", (event) => {
+    if (claimedTurn && !startedWechatTurn && event.reason !== "manual") claimCompactionSignal = event.signal;
+  });
+  pi.on("session_compact", () => { claimCompactionSignal = undefined; });
+
   pi.on("before_agent_start", async (event) => {
-    const fromWechat =
-      isWechatPrompt(event.prompt ?? "") || activeTurn !== null;
+    // 只接受已核销的渠道 claim；预占 activeTurn 不等于 pi 已接受派发。
+    // skill/prompt 会在 input 后展开；普通消息仍用 input 事件识别来源，不检查呈现前缀。
+    const fromWechat = claimedTurn !== null && claimedTurn === activeTurn && runOrigin === "channel-input";
+    if (fromWechat) {
+      startedWechatTurn = activeTurn;
+      claimedTurn = null;
+      clearClaim();
+    }
     if (!fromWechat) return;
     return {
       systemPrompt: event.systemPrompt + systemPromptSuffix(fromWechat),
@@ -1061,19 +1774,35 @@ export default function wechatBridge(pi: ExtensionAPI) {
     updateStatus(ctx);
   });
 
-  pi.on("agent_settled", async (_event, ctx) => {
+  pi.on("agent_settled", async (_event, ctx) => trackInbound(settleRun(ctx)));
+
+  async function settleRun(ctx: ExtensionContext): Promise<void> {
+    // 一次 run 结束：来源归未知，等下一次 input 事件重新判定（adr/0016）。
+    // 放在函数开头：下面「无 activeTurn」的提前 return 同样必须复位。
+    runOrigin = "unknown";
+    // claim 也在这里收口（adr/0016）：pi.sendUserMessage 是发后不管——prompt 内部失败
+    // （compaction 进行中、无模型等）只走 runner.emitError，不会让派发侧的 await 抛，
+    // 那两处清理因此覆盖不到「input 事件没发出来」的情形。留到 TTL 的话，这 5 秒内的
+    // 一次本地输入会被判成渠道输入。run 已结束，未核销的 claim 不可能再被核销。
+    clearClaim();
+    claimedTurn = null;
     timeoutTimer?.disarm();
     timeoutTimer = null;
     const turn = activeTurn;
-    activeTurn = null;
     const summary = lastEndSummary;
+    const accepted = startedWechatTurn === turn;
+    if (accepted) activeTurn = null;
     lastEndSummary = null;
-    if (!turn) {
+    startedWechatTurn = null;
+    if (!turn || !accepted) {
+      if (turn) await failUnconfirmedTurn(turn, "settled");
+      if (connected && !queuedHistoryCount && pendingTurns.length) await pumpTurn();
       log.debug("agent settled without an active WeChat turn");
       updateStatus(ctx);
       return;
     }
-    if (!bot || !connected) {
+    if (!bot || !connected || recoveringSession) {
+      forgetClientIdList(turn.clientIds ?? []);
       log.warn("agent settled but bridge is disconnected — reply dropped");
       updateStatus(ctx);
       return;
@@ -1088,6 +1817,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
       action.kind === "reply" ||
       (action.kind === "silent" && turn.queuedAttachments.length > 0);
     let replyDelivered = false;
+    sendingReply = true;
     try {
       switch (action.kind) {
         case "aborted":
@@ -1123,29 +1853,35 @@ export default function wechatBridge(pi: ExtensionAPI) {
         userId: turn.reply.userId,
         error: bridgeError,
       });
+    } finally {
+      sendingReply = false;
     }
 
-    // turn 生命周期终结：回复成功 / 中止 / 静默 → 写 settled。唯一例外是「有回发
+    // turn 生命周期终结：回复成功 / 中止 / 静默 → settlement。唯一例外是「有回发
     // 内容但发送失败」——此时保留 unsettled，崩溃回放会重新处理，保证至少一次送达
     //（adr/0011）。
-    if (turn.turnId && (!hasReplyDeliverable || replyDelivered)) {
+    // 不按 turn.turnId 过滤：无 turnId 的媒体 turn 也要走到 settleTurn，它在那里
+    // 落去重键（adr/0015）——否则重启后平台重投的媒体消息会被再处理一遍。
+    if (!hasReplyDeliverable || replyDelivered) {
       await settleTurn(turn);
+    } else if (!turn.turnId) {
+      forgetClientIdList(turn.clientIds ?? []);
     }
 
     // Advance the queue — unless a "stop" folded the backlog into the next
-    // inbound message (preserveQueuedTurnsAsHistory is set), or a message that
+    // inbound message (queuedHistoryCount is nonzero), or a message that
     // arrived during the reply await above already claimed activeTurn via
     // pumpTurn. Without this guard, two turns could be in flight at once and
     // the followUp drain would drop one reply.
     if (
-      !preserveQueuedTurnsAsHistory &&
+      !queuedHistoryCount &&
       activeTurn === null &&
       pendingTurns.length > 0
     ) {
       await pumpTurn();
     }
     updateStatus(ctx);
-  });
+  }
 
   // ── wechat_attach tool ───────────────────────────────────────────────
 
@@ -1249,6 +1985,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
   // ── /wechat command ──────────────────────────────────────────────────
 
   const startWechat = async (_args: string | undefined, ctx: ExtensionContext) => {
+    if (stopping) await stopping;
     if (connected && bot) {
       const action = await ctx.ui.select("WeChat is connected", [
         "Reconnect",
@@ -1257,10 +1994,14 @@ export default function wechatBridge(pi: ExtensionAPI) {
         "Cancel",
       ]);
       if (action === "Reconnect") {
-        await shutdownBot();
+        const done = shutdownBot();
+        updateStatus(ctx);
+        await done;
         // fall through to login flow below
       } else if (action === "Disconnect") {
-        await shutdownBot();
+        const done = shutdownBot();
+        updateStatus(ctx);
+        await done;
         ctx.ui.setStatus("wechat", undefined);
         ctx.ui.notify("WeChat disconnected", "info");
         log.info("disconnected");
@@ -1277,18 +2018,124 @@ export default function wechatBridge(pi: ExtensionAPI) {
       }
     }
 
-    bot = new WeChatBot({
-      storage: "file",
-      logger: createLogger({ transport: fileTransport, level: "info" }),
-    });
+    // 连接流程重入保护（adr/0017）：QR 等待期间再执行一次 /wechat 不能起第二份传输。
+    // 同进程的两个 poller 共享同一个游标文件、会互相推进游标——正是单例锁要防的静默丢
+    // 消息；而锁对「同一个 pid + 同一份出生证明」必须放行（/new 接管自己的残锁，见
+    // decideLockAction 规则 4），所以这道检查只能放在桥内。
+    // connecting 在取锁前置位，否则连续两次 /wechat 会双双越过它。
+    if (connecting) {
+      log.info("connect ignored — already connecting");
+      ctx.ui.notify(
+        "微信桥正在连接中（可能正在等待扫码），请等当前连接流程结束。",
+        "warning",
+      );
+      return;
+    }
+    if (localTransportOwner !== null) {
+      ctx.ui.notify("本进程已有微信桥正在连接或运行。", "warning");
+      return;
+    }
+    localTransportOwner = transportOwner;
     connecting = true;
+    starting = connectTransport(ctx);
+    try {
+      await starting;
+    } finally {
+      starting = null;
+      connecting = false;
+      if (!heldLock) releaseLocalTransport();
+    }
+  };
+
+  async function connectTransport(ctx: ExtensionContext): Promise<void> {
+    // 单例锁（adr/0017）：一个 pi 进程最多持有一份微信传输。SDK 的游标存在共享的
+    // FileStorage 里，双 poll 会互相推进游标——不是抢，而是双向静默丢消息。
+    let lock: BridgeLockResult;
+    try {
+      lock = await acquireBridgeLock(bridgeLockPath);
+    } catch (e) {
+      // 读锁文件的 IO 异常（权限、目录被占）必须让用户看见：这里还没建 bot，
+      // 走不到下面 login 的 catch，静默失败会变成「执行了 /wechat 却什么也没发生」。
+      bridgeError = `WeChat bridge lock unavailable: ${e instanceof Error ? e.message : String(e)}`;
+      log.error("bridge lock acquire failed", {
+        lockPath: bridgeLockPath,
+        error: String(e),
+      });
+      connecting = false;
+      updateStatus(ctx);
+      ctx.ui.notify(
+        `无法获取微信桥单例锁（${bridgeLockPath}）：${e instanceof Error ? e.message : String(e)}\n请检查该文件的读写权限后重试。`,
+        "error",
+      );
+      return;
+    }
+    if (lock.kind !== "acquired") {
+      const holder = "holder" in lock ? lock.holder : null;
+      const reason =
+        lock.kind === "held"
+          ? `另一个 pi 进程正在使用微信桥（pid ${holder!.pid}，启动于 ${holder!.startedAt}）。`
+          : lock.kind === "unverifiable"
+            ? `无法确认锁持有者 pid ${holder!.pid} 是否存活（当前平台无法读取进程指纹）。`
+            : lock.kind === "busy"
+              ? "另一个连接正在更新微信桥单例锁，请稍后重试。"
+              : "锁文件内容无法解析，无法确认是否还有进程在使用微信桥。";
+      bridgeError = holder
+        ? `WeChat bridge already in use (pid ${holder.pid})`
+        : "WeChat bridge lock is unreadable";
+      log.warn("bridge lock refused", {
+        kind: lock.kind,
+        holderPid: holder?.pid,
+        holderStartedAt: holder?.startedAt,
+        lockPath: bridgeLockPath,
+      });
+      connecting = false;
+      updateStatus(ctx);
+      ctx.ui.notify(
+        lock.kind === "busy"
+          ? `${reason}\n若持续出现，请确认没有其他进程在连接或释放微信桥后，再手动删除门闩：${bridgeLockPath}.gate`
+          : `${reason}\n请先关闭那个 pi 进程。若确认它已退出，可手动删除锁文件：${bridgeLockPath}`,
+        "error",
+      );
+      return;
+    }
+    heldLock = lock.holder;
+    log.info("bridge lock acquired", {
+      tookOver: lock.tookOver,
+      lockPath: bridgeLockPath,
+    });
+    if (stopping) return;
+
+    // 去重记录必须在任何消息到来之前载入（adr/0015）。放在取锁之后：只有持锁进程才该
+    // 碰这个共享文件——load 在超阈值时会截断重写它（adr/0017）。
+    await seen.load();
+    if (stopping) return;
+
+    try {
+      bot = new WeChatBot({
+        storage: "file",
+        storageDir,
+        logger: createLogger({ transport: fileTransport, level: "info" }),
+      });
+    } catch (e) {
+      // 构造抛错也要复位 connecting：入口的重入保护靠它，卡在 true 会让后续 /wechat
+      // 永远被拒（只能重启进程恢复）。
+      connecting = false;
+      // 锁同样要放掉：桥没建起来却占着锁，另一个 pi 进程会被告知「正在使用微信桥」，
+      // 而事实是本进程连传输都没有（adr/0017 的释放时机里也要算这一条）。
+      await releaseHeldLock();
+      throw e;
+    }
+    // connecting 已在入口置位（重入保护），这里只刷状态。
     updateStatus(ctx);
 
+    loginAbort = new AbortController();
     try {
       const creds = await bot.login({
         force: false,
+        signal: loginAbort.signal,
         callbacks: {
           onQrUrl: (url) => {
+            if (stopping) return;
             qrTerminal.generate(url, { small: true }, (qr: string) => {
               process.stderr.write("\n");
               process.stderr.write("  📱 Scan this QR code in WeChat:\n\n");
@@ -1300,15 +2147,19 @@ export default function wechatBridge(pi: ExtensionAPI) {
             ctx.ui.setStatus("wechat", `⏳ Scan QR in WeChat… (${url})`);
           },
           onScanned: () => {
+            if (stopping) return;
             ctx.ui.setStatus("wechat", "📱 Scanned — confirm in WeChat…");
           },
           onExpired: () => {
+            if (stopping) return;
             ctx.ui.setStatus("wechat", "⏳ QR expired — new one coming…");
           },
         },
       });
 
+      if (stopping) return;
       connected = true;
+      inboundContext = ctx;
       // 占用远端豁免（adr/0014）：连接期间没有真人在 TUI 前，selector 的确认框按调用点
       // 声明的默认值直接放行。解除函数由 shutdownBot / 登录失败路径释放（幂等）。
       // 先释放再占用：登录中重复执行 /wechat 时不能覆盖上一份解除函数（否则引用计数泄漏，
@@ -1322,7 +2173,6 @@ export default function wechatBridge(pi: ExtensionAPI) {
           mode: confirmGateMode(),
         });
       }
-      connecting = false;
       bridgeError = undefined;
       welcomedUsers.clear();
       ctx.ui.notify(
@@ -1331,44 +2181,111 @@ export default function wechatBridge(pi: ExtensionAPI) {
       );
       log.info("connected", { accountId: creds.accountId });
 
+      const connection = bot;
+      let expiryCleanup: Promise<void> = Promise.resolve();
+      let recoveryReady: Promise<boolean> | null = null;
+      bot.on("batch:start", () => {
+        if (bot !== connection || !connected) return;
+        groupFlushNotBefore = Infinity;
+        scheduleGroupFlush(ctx);
+      });
+      bot.on("batch:end", () => {
+        if (bot !== connection || !connected) return;
+        groupFlushNotBefore = Date.now() + GROUP_IDLE_WINDOW_MS;
+        scheduleGroupFlush(ctx);
+      });
       bot.onMessage(async (msg: IncomingMessage) => {
-        await dispatchMessage(msg, ctx);
+        // 等的是重登和清理都完成的信号，而不只是清理。等待者不计入旧会话的在途工作。
+        while (bot === connection && connected && recoveringSession && recoveryReady) {
+          if (!(await recoveryReady)) break;
+        }
+        if (bot === connection && connected && !recoveringSession) {
+          await trackInbound(dispatchMessage(msg, ctx));
+        } else {
+          log.warn("message dropped — bridge not connected", {
+            userId: msg.userId,
+            type: msg.type,
+            reason: recoveringSession ? "session recovery interrupted" : "connection closed",
+          });
+        }
       });
 
       bot.on("error", (err) => {
+        if (bot !== connection || !connected) return;
         bridgeError = err instanceof Error ? err.message : String(err);
         log.error("SDK error", { error: bridgeError });
         updateStatus(ctx);
       });
       bot.on("session:expired", () => {
+        if (bot !== connection || !connected || recoveringSession) return;
+        recoveringSession = true;
+        recoveryReady = new Promise<boolean>((resolve) => { finishRecovery = resolve; });
+        transportEpoch++;
         bridgeError = "Session expired — re-login…";
         log.warn("session expired — re-login required");
-        // session 过期后 context_token 被平台清除（docs/protocol.md），journal
-        // 中未结算的 turn 已无法回放（回复会因失效 token 路由失败）。清空之，
-        // 避免用失效 token 重放（adr/0011）。
-        void journal.discard();
+        // SDK 重登会重拉报文。先让旧连接的在途工作退出，再清失效 token 和预占。
+        const oldWork = [...inboundWork];
+        expiryCleanup = trackInbound(Promise.allSettled(oldWork).then(async () => {
+          forgetClientIds(groups.drainPending().flatMap((group) => group.messages));
+          forgetClientIds(deferredDispatches.splice(0).map(({ msg }) => msg));
+          for (const turn of pendingTurns.splice(0)) forgetClientIdList(turn.clientIds ?? []);
+          queuedHistoryCount = 0;
+          forgetClientIdList(activeTurn?.clientIds ?? []);
+          activeTurn = null;
+          startedWechatTurn = null;
+          claimedTurn = null;
+          clearClaim();
+          bufferedByClientId.clear();
+          noteQueueDepth();
+          await journal.discard();
+        }));
         updateStatus(ctx);
       });
       bot.on("session:restored", () => {
-        bridgeError = undefined;
-        updateStatus(ctx);
+        const finish = finishRecovery;
+        if (bot !== connection || !connected || !finish) return;
+        void expiryCleanup.then(() => {
+          if (bot !== connection || !connected || finishRecovery !== finish) return;
+          finishRecovery = null;
+          recoveryReady = null;
+          recoveringSession = false;
+          bridgeError = undefined;
+          finish(true);
+          updateStatus(ctx);
+        }).catch((error) => {
+          finish(false);
+          log.error("session restore cleanup failed", { error: String(error) });
+        });
       });
 
-      startPromise = bot.start().catch((e) => {
-        bridgeError = e instanceof Error ? e.message : String(e);
-        connected = false;
-        releaseConfirmGate();
+      // 崩溃回放（adr/0011）的第一步：先把未结算记录的报文身份记进内存（adr/0015），
+      // 再启动轮询。反过来的话，首轮 poll 投回的重投报文会在回放认领之前走正常派发，
+      // 同一条消息被回答两次——「回放先占住键」只有在这个顺序下才真的成立。
+      // 回放与预占均在轮询前完成，避免读取到刚由实时路径写入的记录。
+      await trackInbound(replayJournalTurns());
+      if (!connected) return;
+      startPromise = connection.start();
+      void startPromise.catch(async (error) => {
+        if (bot !== connection || stopping) return;
+        log.error("bridge poll start failed", { error: String(error) });
+        await shutdownBot();
+        bridgeError = error instanceof Error ? error.message : String(error);
         updateStatus(ctx);
-      });
-
-      // 崩溃回放：重连成功后重放未结算的文本 turn（adr/0011）。
-      await replayJournalTurns();
-
+      }).catch((error) => log.error("bridge poll cleanup failed", { error: String(error) }));
+      await trackInbound(pumpTurn());
       updateStatus(ctx);
     } catch (e) {
+      if (stopping) return;
       connecting = false;
       connected = false;
+      finishRecovery?.(false);
+      finishRecovery = null;
       releaseConfirmGate();
+      await gracefulStop(bot, startPromise);
+      await Promise.allSettled([...inboundWork]);
+      await seen.flush();
+      // 登录失败也要放掉单例锁，否则下次连接会看到自己的残锁（adr/0017）。
+      await releaseHeldLock();
       bridgeError = e instanceof Error ? e.message : String(e);
       updateStatus(ctx);
       ctx.ui.notify(
@@ -1376,8 +2293,10 @@ export default function wechatBridge(pi: ExtensionAPI) {
         "error",
       );
       bot = null;
+    } finally {
+      loginAbort = null;
     }
-  };
+  }
 
   /** 释放远端豁免占用（幂等）。断开 / 登录失败 / 会话替换都会走到这里（adr/0014）。 */
   function releaseConfirmGate(): void {
@@ -1399,16 +2318,91 @@ export default function wechatBridge(pi: ExtensionAPI) {
     log.info("confirm gate disarmed", { owner: "wechat" });
   }
 
-  async function shutdownBot(): Promise<void> {
+  /**
+   * 释放单例锁并留痕（adr/0017）。释放失败不抛出（断开边界没有可返回的错误通道），
+   * 但必须记下来——否则残锁只剩「下次启动靠出生证明判定 stale」这一条暗路，
+   * 排障时看不到任何线索。
+   */
+  async function releaseHeldLock(): Promise<void> {
+    const holder = heldLock;
+    if (!holder) return;
+    // 先清引用再释放：与 releaseConfirmGate 同理，失败后不留坏引用。
+    heldLock = null;
+    const released = await releaseBridgeLock(bridgeLockPath, {
+      pid: holder.pid,
+      birthId: holder.birthId,
+      leaseId: holder.leaseId,
+    });
+    if (!released) {
+      log.warn("bridge lock release failed", {
+        lockPath: bridgeLockPath,
+        holderPid: holder.pid,
+      });
+    }
+  }
+
+  function shutdownBot(): Promise<void> {
+    if (!stopping) stopping = stopConnection().finally(() => { stopping = null; });
+    return stopping;
+  }
+
+  async function stopConnection(): Promise<void> {
+    connected = false;
+    loginAbort?.abort();
+    groupFlushNotBefore = 0;
+    log.info("bridge stopping — waiting for SDK and inbound work");
+    finishRecovery?.(false);
+    finishRecovery = null;
+    transportEpoch++;
+    if (pumpTimer) clearTimeout(pumpTimer);
+    pumpTimer = null;
+    clearClaim();
+    claimedTurn = null;
+    startedWechatTurn = null;
+    runOrigin = "unknown";
     releaseConfirmGate();
+    // 先停止新工作，再等待已有工作，最后释放共享存储的锁。
+    if (groupTimer !== null) {
+      clearTimeout(groupTimer);
+      groupTimer = null;
+    }
+    if (starting) await Promise.allSettled([starting]);
     await gracefulStop(bot, startPromise);
+    await Promise.allSettled([...inboundWork]);
+    // 归组窗口里可能还压着已去重、尚未派发的报文：drainPending() 会交出并清空它们。
+    // 文本保留在 journal；媒体仍依赖平台重投，因此断开时撤掉内存预占。
+    const buffered = groups.snapshot();
+    const discarded = groups.drainPending().flatMap((group) => group.messages);
+    if (buffered.splitChunks + buffered.backlog + buffered.ready > 0) {
+      log.warn("inbound buffer discarded on shutdown", {
+        ...buffered,
+        pendingPackets: discarded.length,
+      });
+    }
+    forgetClientIds(discarded);
+    bufferedByClientId.clear();
+    // 已结算但还在写队列里的去重键：退出前落盘，否则重启后重投会再回一次（adr/0015）。
+    await seen.flush();
+    await releaseHeldLock();
+    releaseLocalTransport();
+    log.info("bridge stopped — SDK and inbound work drained");
     bot = null;
+    inboundContext = null;
+    recoveringSession = false;
     connected = false;
     connecting = false;
+    // 队列里已去重、尚未派发的 turn 同样要撤销去重键：文本 turn 还有 journal 的未结算
+    // 记录可回放，但**媒体 turn 与 skill / prompt turn 没有 turnId、从不进 journal**
+    // （见 settleTurn 的无 turnId 分支），丢弃后只有平台重投能救回它们。留下键的话，
+    // 同进程重连后平台重投的那条会被判成重复而静默丢掉（adr/0015）。
+    for (const dropped of pendingTurns) forgetClientIdList(dropped.clientIds ?? []);
     pendingTurns.length = 0;
     noteQueueDepth();
+    // in-flight 的 turn 也没结算（settleTurn 是唯一的落盘点），去重键同样要撤：
+    // 不撤的话它既没送到用户、又会被判成「见过」，是双输。
+    forgetClientIdList(activeTurn?.clientIds ?? []);
     activeTurn = null;
-    preserveQueuedTurnsAsHistory = false;
+    queuedHistoryCount = 0;
     lastEndSummary = null;
     currentAbort = undefined;
     startPromise = null;

@@ -17,7 +17,7 @@ import { MessageBuilder, MessageParser, type IncomingMessage } from '../message/
 import { MiddlewareEngine, type Middleware } from '../middleware/index.js'
 import { ContextStore, MessagePoller, MessageSender, TypingService } from '../messaging/index.js'
 import { ILinkApi } from '../protocol/api.js'
-import { DEFAULT_BASE_URL, MediaType, type CDNMedia } from '../protocol/types.js'
+import { DEFAULT_BASE_URL, MediaType, type CDNMedia, type WireMessage } from '../protocol/types.js'
 import { FileStorage, MemoryStorage, type Storage } from '../storage/index.js'
 import { HttpClient } from '../transport/http.js'
 
@@ -149,6 +149,7 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
   private credentials?: Credentials
   private messageHandlers: Array<(msg: IncomingMessage) => void | Promise<void>> = []
   private runPromise: Promise<void> | null = null
+  private pollLifetime: AbortController | null = null
 
   constructor(options: WeChatBotOptions = {}) {
     super()
@@ -171,8 +172,7 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
     this.uploader = new MediaUploader(this.api, undefined, this.logger)
     this.downloader = new MediaDownloader(undefined, this.logger)
 
-    // Wire up internal events
-    this.setupPollerEvents()
+    this.poller.on('error', (error) => { this.emit('error', error) })
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -182,14 +182,16 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
   /**
    * Login to WeChat. Uses stored credentials if available, otherwise starts QR flow.
    */
-  async login(options: { force?: boolean; callbacks?: QrLoginCallbacks } = {}): Promise<Credentials> {
+  async login(options: { force?: boolean; callbacks?: QrLoginCallbacks; signal?: AbortSignal } = {}): Promise<Credentials> {
     const creds = await this.auth.login({
       force: options.force,
       baseUrl: this.baseUrl,
       callbacks: options.callbacks,
+      signal: options.signal,
     })
 
-    this.setCredentials(creds)
+    options.signal?.throwIfAborted()
+    await this.setCredentials(creds)
     this.emit('login', creds)
     return creds
   }
@@ -407,32 +409,44 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
   // ═══════════════════════════════════════════════════════════════════
 
   /**
-   * Start receiving messages (long-poll loop).
-   * Call login() first if not already authenticated.
+   * 启动长轮询，先调用 login()。返回的 Promise 在关停收尾（含重登和存储）后完成。
    */
   async start(): Promise<void> {
     if (this.runPromise) return this.runPromise
-
     const creds = this.requireCredentials()
+    const lifetime = new AbortController()
+    this.pollLifetime = lifetime
+    this.runPromise = this.runPolling(creds, lifetime.signal).finally(() => {
+      this.pollLifetime = null
+      this.runPromise = null
+    })
+    return this.runPromise
+  }
 
+  private async runPolling(creds: Credentials, signal: AbortSignal): Promise<void> {
     // Load persisted state
     await Promise.all([
       this.contextStore.load(),
       this.poller.loadCursor(),
     ])
 
+    if (signal.aborted) return
     // Tell the server we're coming online (non-fatal)
     await this.api.notifyStart(creds.baseUrl, creds.token).catch((error) => {
       this.logger.warn(`notifyStart failed (ignored): ${error instanceof Error ? error.message : String(error)}`)
     })
 
-    this.emit('poll:start')
-    this.runPromise = this.poller.start(creds.baseUrl, creds.token)
-
     try {
-      await this.runPromise
+      if (!signal.aborted) this.emit('poll:start')
+      if (!signal.aborted) {
+        await this.poller.start(creds.baseUrl, creds.token, {
+          messages: (messages) => this.deliverBatch(messages, signal),
+          recover: () => this.recoverSession(signal),
+        })
+      }
     } finally {
-      this.runPromise = null
+      // 最后一次存储写入结束后，start() 才能返回给持锁调用方。
+      await this.flushContext()
       // Tell the server we're going offline (non-fatal).
       // Credentials may have rotated after a mid-poll re-login, so re-read them.
       const current = this.credentials ?? creds
@@ -454,8 +468,8 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
 
   /** Stop the bot gracefully. */
   stop(): void {
+    this.pollLifetime?.abort()
     this.poller.stop()
-    this.contextStore.flush().catch(() => {})
     this.emit('close')
   }
 
@@ -590,10 +604,11 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
   // Internal wiring
   // ═══════════════════════════════════════════════════════════════════
 
-  private setupPollerEvents(): void {
-    // Process incoming messages through the pipeline
-    this.poller.on('messages', async (messages) => {
+  private async deliverBatch(messages: WireMessage[], signal: AbortSignal): Promise<void> {
+    this.emit('batch:start')
+    try {
       for (const wire of messages) {
+        if (signal.aborted) break
         // Always remember context tokens
         this.contextStore.remember(wire)
 
@@ -603,41 +618,46 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
 
         // Run through middleware chain
         const ctx = await this.middleware.run(incoming)
-        if (ctx.handled) continue
+        if (ctx.handled || signal.aborted) continue
 
         // Dispatch to message handlers
         this.emit('message', incoming)
         await this.dispatchToHandlers(incoming)
       }
+    } finally {
+      this.emit('batch:end')
+      await this.flushContext()
+    }
+  }
 
-      // Persist context tokens after batch
-      this.contextStore.flush().catch(() => {})
-    })
+  private async flushContext(): Promise<void> {
+    try {
+      await this.contextStore.flush()
+    } catch (error) {
+      this.logger.warn('Could not persist context tokens', { error: String(error) })
+    }
+  }
 
-    // Handle session expiry → re-login
-    this.poller.on('session:expired', async () => {
-      this.logger.warn('Session expired — initiating re-login')
-      this.emit('session:expired')
-
-      try {
-        await this.auth.clearAll()
-        this.typing.clearCache()
-        const creds = await this.login({ force: true })
-        this.emit('session:restored', creds)
-
-        // Restart polling with new credentials
-        await this.poller.resetCursor()
-        // The poller loop will pick up new credentials automatically
-      } catch (error) {
-        this.logger.error(`Re-login failed: ${error instanceof Error ? error.message : String(error)}`)
-        this.emit('error', error)
-      }
-    })
-
-    // Forward poller errors
-    this.poller.on('error', (error) => {
+  private async recoverSession(signal: AbortSignal): Promise<Credentials | undefined> {
+    if (signal.aborted) return undefined
+    this.logger.warn('Session expired — initiating re-login')
+    this.emit('session:expired')
+    try {
+      await this.auth.clearAll()
+      this.typing.clearCache()
+      const previousToken = this.credentials?.token
+      const creds = await this.login({ force: true, signal })
+      // 换 token 时 login 已重置游标；同 token 重登也必须从空游标开始。
+      if (creds.token === previousToken) await this.poller.resetCursor()
+      signal.throwIfAborted()
+      this.emit('session:restored', creds)
+      return creds
+    } catch (error) {
+      if (signal.aborted) return undefined
+      this.logger.error(`Re-login failed: ${error instanceof Error ? error.message : String(error)}`)
       this.emit('error', error)
-    })
+      return undefined
+    }
   }
 
   private async dispatchToHandlers(message: IncomingMessage): Promise<void> {
@@ -653,17 +673,15 @@ export class WeChatBot extends TypedEmitter<BotEventMap> {
     }
   }
 
-  private setCredentials(creds: Credentials): void {
+  private async setCredentials(creds: Credentials): Promise<void> {
     const previousToken = this.credentials?.token
+    if (previousToken && previousToken !== creds.token) {
+      this.typing.clearCache()
+      await this.contextStore.clear()
+      await this.poller.resetCursor()
+    }
     this.credentials = creds
     this.baseUrl = creds.baseUrl
-
-    // If token changed, clear stale state
-    if (previousToken && previousToken !== creds.token) {
-      this.contextStore.clear().catch(() => {})
-      this.typing.clearCache()
-      this.poller.resetCursor().catch(() => {})
-    }
   }
 
   private requireCredentials(): Credentials {

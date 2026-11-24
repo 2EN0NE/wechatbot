@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { ApiError, TransportError } from '../core/errors.js'
 import type { Logger } from '../logger/types.js'
 import type { HttpRequestOptions, HttpResponse, RetryPolicy } from './types.js'
@@ -35,20 +36,22 @@ export class HttpClient {
     let lastError: unknown
 
     for (let attempt = 0; attempt <= this.retryPolicy.maxRetries; attempt++) {
+      options.signal?.throwIfAborted()
       try {
         return await this.executeRequest<T>(options)
       } catch (error) {
         lastError = error
+        options.signal?.throwIfAborted()
 
         if (attempt < this.retryPolicy.maxRetries && this.retryPolicy.isRetryable(error)) {
-          const delay = Math.min(
+          const delayMs = Math.min(
             this.retryPolicy.baseDelayMs * 2 ** attempt,
             this.retryPolicy.maxDelayMs,
           )
           this.logger.debug(`Retry ${attempt + 1}/${this.retryPolicy.maxRetries} in ${delay}ms`, {
             url: options.url,
           })
-          await sleep(delay)
+          await delay(delayMs, undefined, { signal: options.signal })
           continue
         }
 
@@ -89,6 +92,7 @@ export class HttpClient {
     baseUrl: string,
     path: string,
     headers?: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<T> {
     const url = new URL(path, normalizeBaseUrl(baseUrl)).toString()
     const response = await this.request<T>({
@@ -96,6 +100,7 @@ export class HttpClient {
       url,
       headers,
       timeoutMs: 15_000,
+      signal,
     })
     return response.data
   }
@@ -167,10 +172,6 @@ export class HttpClient {
 
 function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, '') + '/'
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 function isAbortError(error: unknown): boolean {

@@ -5,6 +5,8 @@ import { readFile, stat, writeFile, appendFile } from "node:fs/promises";
 const h = vi.hoisted(() => ({
   bots: [] as any[],
   logCalls: [] as Array<{ level: string; event: string; data?: any }>,
+  /** 用例挂钩：bot.start() 一进轮询就投一条报文（模拟「首轮 poll 快于回放」）。 */
+  onStart: null as null | (() => Promise<void> | void),
 }));
 
 vi.mock("qrcode-terminal", () => ({ default: { generate: vi.fn() } }));
@@ -20,9 +22,11 @@ vi.mock("node:fs/promises", () => ({
   }),
   writeFile: vi.fn(async () => {}),
   mkdir: vi.fn(async () => {}),
+  rename: vi.fn(async () => {}),
   appendFile: vi.fn(async () => {}),
   stat: vi.fn(async () => ({ isFile: () => true })),
   mkdtemp: vi.fn(async (prefix: string) => `${prefix}xyz`),
+  unlink: vi.fn(async () => {}),
 }));
 
 vi.mock("@wechatbot/wechatbot", () => {
@@ -31,7 +35,10 @@ vi.mock("@wechatbot/wechatbot", () => {
     sendTyping = vi.fn(async () => {});
     stopTyping = vi.fn(async () => {});
     login = vi.fn(async () => ({ accountId: "acct1", userId: "user1" }));
-    start = vi.fn(async () => {});
+    // 用例钩子：进入轮询的那一刻投一条报文（模拟平台首轮 poll 快于回放）。
+    start = vi.fn(async () => {
+      await h.onStart?.();
+    });
     stop = vi.fn(() => {});
     getCredentials = vi.fn(() => ({ accountId: "acct1", userId: "user1" }));
     onMessageCb: any;
@@ -67,9 +74,11 @@ import wechatBridge from "../src/index.js";
 // ── 假 pi / ctx ────────────────────────────────────────────────────────
 
 type Handler = (event: any, ctx: any) => any;
+const testHandlers: Array<Map<string, Handler[]>> = [];
 
 function makeFakePi() {
   const handlers = new Map<string, Handler[]>();
+  testHandlers.push(handlers);
   const commands = new Map<
     string,
     { description: string; handler: (...a: any[]) => any }
@@ -87,8 +96,12 @@ function makeFakePi() {
     sendUserMessage: vi.fn((content: any, opts?: any) => {
       // 模拟 pi 的 `_tryExecuteExtensionCommand`：expandPromptTemplates + "/name"
       // 会用**命令级 ctx**（含 newSession）执行扩展命令的 handler。
+      const text = typeof content === "string" ? content : content.filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n");
+      if (opts?.deliverAs === "followUp") {
+        const input = handlers.get("input")?.[0]?.({ source: "extension", text }, commandCtx);
+        void Promise.resolve(input).then(() => handlers.get("before_agent_start")?.[0]?.({ prompt: text, systemPrompt: "S" }, commandCtx));
+      }
       if (!opts?.expandPromptTemplates) return;
-      const text = typeof content === "string" ? content : "";
       if (!text.startsWith("/")) return;
       const name = text.slice(1).split(/\s+/)[0];
       const cmd = commands.get(name);
@@ -118,6 +131,8 @@ function makeFakePi() {
       commands.set(name, opts),
     ),
     registerTool: vi.fn((tool: any) => tools.push(tool)),
+    // 积压超限时整批转存到 TUI（adr/0015）：display 为 true 但不触发 turn。
+    sendMessage: vi.fn(),
   };
   /** 等后台命令 handler 跑完（sendUserMessage 是发后不管，测试需显式等待）。 */
   const flushCommands = async (): Promise<void> => {
@@ -152,7 +167,7 @@ function makeFakeCtx(overrides: any = {}): any {
   };
 }
 
-function makeMsg(text: string): any {
+function makeMsg(text: string, over: any = {}): any {
   return {
     userId: "user1",
     text,
@@ -164,7 +179,18 @@ function makeMsg(text: string): any {
     videos: [],
     raw: {},
     _contextToken: "",
+    ...over,
   };
+}
+
+/** 带报文身份的入站消息（去重与归组都要读 raw.client_id）。 */
+function wireMsg(
+  text: string,
+  clientId: string,
+  platformTime: Date,
+  over: any = {},
+): any {
+  return makeMsg(text, { raw: { client_id: clientId }, timestamp: platformTime, ...over });
 }
 
 async function connect(pi: any, commands: Map<string, any>, ctx: any) {
@@ -194,10 +220,14 @@ const ENOENT = () => {
 beforeEach(() => {
   h.bots.length = 0;
   h.logCalls.length = 0;
+  h.onStart = null;
   vi.mocked(readFile).mockImplementation(async () => ENOENT());
 });
 
-afterEach(() => {
+afterEach(async () => {
+  for (const handlers of testHandlers.splice(0)) {
+    await fire(handlers, "session_shutdown", {}, makeFakeCtx());
+  }
   vi.useRealTimers();
   // 远端豁免接口挂在 globalThis 上，跨用例必须清理（ADR-0014）。
   delete (globalThis as { __confirmGateApi?: unknown }).__confirmGateApi;
@@ -234,8 +264,10 @@ describe("发送者白名单鉴权（ADR-0010）", () => {
 
   it("未授权发送者被静默丢弃：不处理、不回复、无欢迎语", async () => {
     const { pi, handlers, commands } = makeFakePi();
-    vi.mocked(readFile).mockImplementation(async () =>
-      JSON.stringify({ allowedUserId: "owner" }),
+    vi.mocked(readFile).mockImplementation(async (path: any) =>
+      String(path).endsWith("wechat-bridge.lock")
+        ? Promise.reject(Object.assign(new Error("ENOENT"), { code: "ENOENT" }))
+        : JSON.stringify({ allowedUserId: "owner" }),
     );
     const ctx = makeFakeCtx();
     await connect(pi, commands, ctx);
@@ -252,8 +284,10 @@ describe("发送者白名单鉴权（ADR-0010）", () => {
 
   it("白名单内的发送者正常处理", async () => {
     const { pi, handlers, commands } = makeFakePi();
-    vi.mocked(readFile).mockImplementation(async () =>
-      JSON.stringify({ allowedUserId: "user1" }),
+    vi.mocked(readFile).mockImplementation(async (path: any) =>
+      String(path).endsWith("wechat-bridge.lock")
+        ? Promise.reject(Object.assign(new Error("ENOENT"), { code: "ENOENT" }))
+        : JSON.stringify({ allowedUserId: "user1" }),
     );
     const ctx = makeFakeCtx();
     await connect(pi, commands, ctx);
@@ -266,8 +300,10 @@ describe("发送者白名单鉴权（ADR-0010）", () => {
 
   it("未授权发送者的命令（含豁免命令）同样被静默丢弃", async () => {
     const { pi, handlers, commands, commandCtx } = makeFakePi();
-    vi.mocked(readFile).mockImplementation(async () =>
-      JSON.stringify({ allowedUserId: "owner" }),
+    vi.mocked(readFile).mockImplementation(async (path: any) =>
+      String(path).endsWith("wechat-bridge.lock")
+        ? Promise.reject(Object.assign(new Error("ENOENT"), { code: "ENOENT" }))
+        : JSON.stringify({ allowedUserId: "owner" }),
     );
     const ctx = makeFakeCtx();
     await connect(pi, commands, ctx);
@@ -373,7 +409,9 @@ describe("桥接层薄 journal（ADR-0011）", () => {
     await connect(pi, commands, ctx);
 
     expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
-    expect(pi.sendUserMessage).toHaveBeenCalledWith("[wechat] replayed hello", {
+    expect(pi.sendUserMessage).toHaveBeenCalledWith(
+      expect.stringMatching(/^\[wechat\] \[[^\]]+\] replayed hello$/),
+      {
       deliverAs: "followUp",
     });
     expect(bot().reply).not.toHaveBeenCalled();
@@ -448,7 +486,9 @@ describe("turn 串行化（核心链路）", () => {
 
     await onMsg(msgA);
     expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
-    expect(pi.sendUserMessage).toHaveBeenCalledWith("[wechat] hello A", {
+    expect(pi.sendUserMessage).toHaveBeenCalledWith(
+      expect.stringMatching(/^\[wechat\] \[[^\]]+\] hello A$/),
+      {
       deliverAs: "followUp",
     });
 
@@ -470,6 +510,7 @@ describe("turn 串行化（核心链路）", () => {
     // 首条消息先回发欢迎语，故第 1 次 reply 是欢迎语、第 2 次才是回复 A
     expect(bot().reply).toHaveBeenNthCalledWith(2, msgA, "reply A");
     expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+    // 时间行按会话 60 秒节流：B 紧跟 A，因此**不带**时间行（adr/0016 呈现层节流）。
     expect(pi.sendUserMessage).toHaveBeenLastCalledWith("[wechat] hello B", {
       deliverAs: "followUp",
     });
@@ -617,6 +658,7 @@ describe("命令门禁", () => {
 
     // 用户级开启 review：skill 命令作为 turn 穿透
     vi.mocked(readFile).mockImplementation(async (path: any) => {
+      if (String(path).endsWith("wechat-bridge.lock")) ENOENT(); // 用例里锁文件不存在
       if (String(path).startsWith("/fake/agent")) {
         return JSON.stringify({ commands: { review: "on" } });
       }
@@ -698,7 +740,7 @@ describe("sendUserMessage 重试", () => {
     await p;
 
     expect(pi.sendUserMessage).toHaveBeenCalledTimes(4);
-    expect(bot().reply).toHaveBeenCalledWith(msg, "消息处理失败：boom");
+    expect(bot().reply).toHaveBeenCalledWith(msg, "[bridge] 消息处理失败：boom");
 
     // 最终失败也写 settled，避免崩溃回放无限重试同一条已终结 turn（adr/0011）。
     const settleCall = vi
@@ -785,7 +827,7 @@ describe("agent_start 替代计时器不误报（审查 P1）", () => {
 });
 
 describe("扩展命令穿透错误处理（审查 P3）", () => {
-  it("sendUserMessage 拒绝时向微信返回边界安全回执", async () => {
+  it("sendUserMessage 同步拒绝时向微信返回边界安全回执", async () => {
     const { pi, handlers, commands } = makeFakePi();
     pi.getCommands.mockReturnValue([
       {
@@ -797,12 +839,13 @@ describe("扩展命令穿透错误处理（审查 P3）", () => {
     ]);
     vi.mocked(readFile).mockImplementation(async (path: any) => {
       const p = String(path);
+      if (p.endsWith("wechat-bridge.lock")) ENOENT(); // 用例里锁文件不存在
       if (p.startsWith("/fake/agent"))
         return JSON.stringify({ commands: { extcmd: "on" } });
       if (p.startsWith("/proj")) return JSON.stringify({});
       return "export default function ext() {}"; // 非交互型扩展源码
     });
-    pi.sendUserMessage.mockRejectedValue(new Error("dispatch boom"));
+    pi.sendUserMessage.mockImplementation(() => { throw new Error("dispatch boom"); });
     const ctx = makeFakeCtx();
     await connect(pi, commands, ctx);
     await fire(handlers, "session_start", {}, ctx); // reloadConfig 填充 pluginSources + 配置
@@ -815,8 +858,32 @@ describe("扩展命令穿透错误处理（审查 P3）", () => {
     });
     expect(bot().reply).toHaveBeenCalledWith(
       msg,
-      "扩展命令执行失败：dispatch boom",
+      "扩展命令提交失败：dispatch boom",
     );
+  });
+
+  it("只确认提交，同进程拦重投而不落盘", async () => {
+    const { pi, handlers, commands } = makeFakePi();
+    pi.getCommands.mockReturnValue([
+      { name: "extcmd", source: "extension", description: "扩展", sourceInfo: { path: "/fake/ext.ts" } },
+    ]);
+    vi.mocked(readFile).mockImplementation(async (path: any) => {
+      const p = String(path);
+      if (p.endsWith("wechat-bridge.lock")) ENOENT();
+      if (p.startsWith("/fake/agent")) return JSON.stringify({ commands: { extcmd: "on" } });
+      if (p.startsWith("/proj")) return JSON.stringify({});
+      return "export default function ext() {}";
+    });
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    await fire(handlers, "session_start", {}, ctx);
+    const msg = wireMsg("/extcmd", "submitted", new Date());
+    await bot().onMessageCb(msg);
+    await bot().onMessageCb(msg);
+    expect(pi.sendUserMessage).toHaveBeenCalledOnce();
+    expect(replyTexts()).toContainEqual(expect.stringContaining("未确认执行结果"));
+    await fire(handlers, "session_shutdown", {}, ctx);
+    expect(vi.mocked(appendFile).mock.calls.some(([, value]) => value === '{"clientId":"submitted"}\n')).toBe(false);
   });
 
   it("交互型扩展不入 pluginSources，被当作普通消息转发", async () => {
@@ -831,6 +898,7 @@ describe("扩展命令穿透错误处理（审查 P3）", () => {
     ]);
     vi.mocked(readFile).mockImplementation(async (path: any) => {
       const p = String(path);
+      if (p.endsWith("wechat-bridge.lock")) ENOENT(); // 用例里锁文件不存在
       if (p.startsWith("/fake/agent")) return JSON.stringify({});
       if (p.startsWith("/proj")) return JSON.stringify({});
       return "ctx.ui.select('pick');"; // 交互型
@@ -1049,6 +1117,7 @@ describe("桥指标：dropped / stalled 接线（ADR-0013）", () => {
       { name: "review", source: "skill", description: "审阅" },
     ]);
     vi.mocked(readFile).mockImplementation(async (path: any) => {
+      if (String(path).endsWith("wechat-bridge.lock")) ENOENT(); // 用例里锁文件不存在
       if (String(path).startsWith("/fake/agent")) {
         return JSON.stringify({ commands: { review: "on" } });
       }
@@ -1199,24 +1268,29 @@ describe("远端豁免接线（ADR-0014）", () => {
     expect(bot()).toBeTruthy();
   });
 
-  it("登录中重复 /wechat 不会泄漏豁免占用：arm 次数与 disarm 次数配平", async () => {
+  it("连接流程中再次 /wechat 被拒绝（adr/0017）：同进程不起第二份传输，豁免只 arm 一次", async () => {
     const gate = installFakeConfirmGate();
     const { pi, handlers, commands } = makeFakePi();
     const ctx = makeFakeCtx();
     wechatBridge(pi);
     const startWechat = commands.get("wechat")!;
 
-    // 两个 startWechat 并发在飞行中（connected 仍为 false，两次都会走到 arm）。
+    // 两个 startWechat 并发在飞行中（connected 仍为 false）。第二次必须在建 bot / arm 之前
+    // 就被拒：同进程两份 poller 共享游标文件，而单例锁对「同 pid + 同出生证明」必须放行
+    // （/new 要接管自己的残锁），挡不住这条路（adr/0017）。
     await Promise.all([
       startWechat.handler(undefined, ctx),
       startWechat.handler(undefined, ctx),
     ]);
-    expect(gate.arm).toHaveBeenCalledTimes(2);
-    // 第二次占用前先释放第一次的解除函数，否则 selector 引用计数泄漏、永久 armed。
-    expect(gate.disarm).toHaveBeenCalledTimes(1);
+    expect(h.bots).toHaveLength(1);
+    expect(gate.arm).toHaveBeenCalledTimes(1);
+    expect(
+      h.logCalls.some((c) => c.event === "connect ignored — already connecting"),
+    ).toBe(true);
 
+    // 拒绝发生在占用之后，所以 arm / disarm 仍然配平（不泄漏 selector 引用计数）。
     await fire(handlers, "session_shutdown", {}, ctx);
-    expect(gate.disarm).toHaveBeenCalledTimes(2);
+    expect(gate.disarm).toHaveBeenCalledTimes(1);
   });
 
   it("解除函数抛错（selector 侧 stale ctx）不打断关闭流程：先摘引用再调用，不重放坏引用", async () => {
@@ -1294,7 +1368,7 @@ describe("远端豁免接线（ADR-0014）", () => {
 
   it("armed + 会话替换成功：session_start 自动重连并补发 ack", async () => {
     installFakeConfirmGate();
-    const { pi, handlers, commands, commandCtx, flushCommands } = makeFakePi();
+    const { pi, handlers, commands, flushCommands } = makeFakePi();
     const ctx = makeFakeCtx();
     await connect(pi, commands, ctx);
     const botsBefore = h.bots.length;
@@ -1407,7 +1481,7 @@ describe("内部 /new 命令（adr/0014）", () => {
     await sent;
 
     // 派发点已回执「已受理」：即使 handler 永不执行，用户也不会「发了 /new 没反应」。
-    expect(replyTexts().some((t) => t.includes("Starting a new session"))).toBe(true);
+    expect(replyTexts().some((t) => t.includes("正在开启新会话"))).toBe(true);
     expect(commandCtx.newSession).not.toHaveBeenCalled();
 
     await vi.advanceTimersByTimeAsync(31_000);
@@ -1479,5 +1553,1089 @@ describe("内部 /new 命令（adr/0014）", () => {
 
     await bot().onMessageCb(makeMsg("/help"));
     expect(replyTexts().join("\n")).not.toContain("wechat-internal-new");
+  });
+});
+
+// ── 消息完整性（ADR-0015）与来源判定（ADR-0016）─────────────────────────
+
+describe("重投去重（ADR-0015）", () => {
+  it("同一 client_id 被投递两次只处理一次，并记 dropped 日志", async () => {
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const onMsg = bot().onMessageCb;
+    const at = new Date();
+
+    await onMsg(wireMsg("hello", "c1", at));
+    await onMsg(wireMsg("hello", "c1", at)); // 平台重投
+
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(
+      h.logCalls.some((c) => c.event === "message dropped — duplicate"),
+    ).toBe(true);
+  });
+
+
+  it("立即派发抛错时撤销去重键（同进程重投仍会被处理，不会静默消失）", async () => {
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const onMsg = bot().onMessageCb;
+    // 图片消息走 buildPiContent → bot.download；替身没有 download，必然抛错。
+    const img = wireMsg("[image]", "dim1", new Date(), { type: "image" });
+
+    await onMsg(img);
+    expect(
+      h.logCalls.some((c) => c.event === "dispatch failed — message lost"),
+    ).toBe(true);
+
+    // 平台重投同一条报文：去重键已在失败路径撤销，不能被判成重复。
+    await onMsg(img);
+    expect(
+      h.logCalls.some((c) => c.event === "message dropped — duplicate"),
+    ).toBe(false);
+  });
+  /** 去重落盘的调用（mock 的 appendFile 里挑出 wechat-seen.jsonl）。 */
+  function seenWrites(): any[][] {
+    return vi
+      .mocked(appendFile)
+      .mock.calls.filter((c) => String(c[0]).endsWith("wechat-seen.jsonl"));
+  }
+
+  it("去重标记在 turn 结算时才落盘：派发前崩溃的报文重投后仍会被处理（ADR-0015）", async () => {
+    vi.mocked(appendFile).mockClear();
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const onMsg = bot().onMessageCb;
+
+    await onMsg(wireMsg("hello", "settle1", new Date()));
+    // 已派发给 pi、还没结算：此刻崩溃的话，平台重投必须还能被处理。
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(seenWrites()).toHaveLength(0);
+
+    await fire(
+      handlers,
+      "agent_end",
+      { messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }] }] },
+      ctx,
+    );
+    await fire(handlers, "agent_settled", {}, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(seenWrites()).toHaveLength(1);
+    expect(String(seenWrites()[0]![1])).toContain("settle1");
+  });
+
+  it("命令不进 journal：报文身份在处理完当场落盘", async () => {
+    vi.mocked(appendFile).mockClear();
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(wireMsg("/help", "cmd1", new Date()));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(seenWrites()).toHaveLength(1);
+    expect(String(seenWrites()[0]![1])).toContain("cmd1");
+  });
+
+  it("不同 client_id 的三条消息就是三次 turn（回复数 = 逻辑消息数）", async () => {
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const onMsg = bot().onMessageCb;
+    const at = new Date();
+
+    for (const id of ["a", "b", "c"]) await onMsg(wireMsg(`msg ${id}`, id, at));
+    // 串行：一次只有一条 in-flight，其余排队
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(
+      h.logCalls.some(
+        (c) => c.event === "queued turn for pi" && c.data?.queued === 2,
+      ),
+    ).toBe(true);
+
+    await fire(handlers, "agent_end", {
+      messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }] }],
+    }, ctx);
+    await fire(handlers, "agent_settled", {}, ctx);
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("拆包批次（ADR-0015）", () => {
+  it("一条长消息被平台切成两段：合并成一个 turn、一条 journal 记录", async () => {
+    vi.useFakeTimers();
+    vi.mocked(appendFile).mockClear();
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const onMsg = bot().onMessageCb;
+
+    const at = new Date();
+    const head = `HEAD-${"a".repeat(4500)}`;
+    const tail = `TAIL-${"b".repeat(4500)}`;
+    await onMsg(wireMsg(head, "s1", at));
+    await onMsg(wireMsg(tail, "s2", new Date(at.getTime() + 100)));
+
+    // 窗口内不派发
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    const content = pi.sendUserMessage.mock.calls[0]![0] as string;
+    expect(content).toContain("HEAD-");
+    expect(content).toContain("TAIL-");
+    expect(
+      h.logCalls.some((c) => c.event === "split batch merged" && c.data?.chunks === 2),
+    ).toBe(true);
+
+    const admitted = vi
+      .mocked(appendFile)
+      .mock.calls.filter(
+        (c) =>
+          String(c[0]).endsWith("wechat-journal.jsonl") &&
+          String(c[1]).includes('"kind":"admitted"') &&
+          !JSON.parse(String(c[1])).buffered,
+      );
+    expect(admitted).toHaveLength(1);
+    expect(JSON.parse(String(admitted[0]![1])).replaces).toHaveLength(2);
+  });
+
+  it("两条各 4500 字的真实消息（平台时间差 > 300ms）不合并", async () => {
+    vi.useFakeTimers();
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const onMsg = bot().onMessageCb;
+
+    const at = new Date();
+    await onMsg(wireMsg(`A-${"a".repeat(4500)}`, "p1", at));
+    await onMsg(wireMsg(`B-${"b".repeat(4500)}`, "p2", new Date(at.getTime() + 5000)));
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1); // 首条先派发，第二条排队
+    expect(h.logCalls.some((c) => c.event === "split batch merged")).toBe(false);
+  });
+});
+
+describe("离线积压（ADR-0015）", () => {
+  const old = () => new Date(Date.now() - 5 * 60_000);
+
+  it("/stop 不等待积压窗口或媒体下载", async () => {
+    vi.useFakeTimers();
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    await bot().onMessageCb(makeMsg("active"));
+    await fire(handlers, "agent_start", {}, ctx);
+    let finishDownload!: () => void;
+    bot().download = vi.fn(() => new Promise<void>((resolve) => { finishDownload = resolve; }));
+    await bot().onMessageCb(wireMsg("[image]", "old-image", old(), { type: "image" }));
+    await vi.advanceTimersByTimeAsync(350);
+    expect(bot().download).toHaveBeenCalled();
+    await bot().onMessageCb(makeMsg("/stop"));
+    expect(ctx.abort).toHaveBeenCalledOnce();
+    finishDownload();
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  it("/stop 不折叠当时仍在归组的离线报文", async () => {
+    vi.useFakeTimers();
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const current = bot();
+    await current.onMessageCb(makeMsg("active"));
+    await current.onMessageCb(makeMsg("already queued"));
+    await fire(handlers, "agent_start", {}, ctx);
+    await current.onMessageCb(wireMsg("first old", "stop-old-1", old()));
+    await current.onMessageCb(wireMsg("second old", "stop-old-2", old()));
+    await current.onMessageCb(makeMsg("/stop"));
+    expect(ctx.abort).toHaveBeenCalledOnce();
+    await fire(handlers, "agent_settled", {}, ctx);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(pi.sendUserMessage.mock.calls[1]![0]).toEqual(expect.stringContaining("already queued"));
+    expect(pi.sendUserMessage.mock.calls[1]![0]).toEqual(expect.stringContaining("Current WeChat message: first old"));
+    expect(pi.sendUserMessage.mock.calls[1]![0]).not.toContain("second old");
+    await fire(handlers, "agent_settled", {}, ctx);
+    expect(pi.sendUserMessage.mock.calls[2]![0]).toContain("second old");
+  });
+
+  it("≤ 20 条逐条成 turn", async () => {
+    vi.useFakeTimers();
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const onMsg = bot().onMessageCb;
+
+    for (let i = 0; i < 3; i++) {
+      await onMsg(wireMsg(`old ${i}`, `b${i}`, old()));
+    }
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(
+      h.logCalls.some(
+        (c) => c.event === "queued turn for pi" && c.data?.queued === 2,
+      ),
+    ).toBe(true);
+  });
+
+  it("慢命令不截断同批拆包，且窗口从批次末尾开始", async () => {
+    vi.useFakeTimers();
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const current = bot();
+    const boundary = (event: string) => current.on.mock.calls.find(([name]: [string]) => name === event)![1]();
+    const timestamp = new Date();
+    const head = "x".repeat(4500);
+    boundary("batch:start");
+    await current.onMessageCb(wireMsg(head, "split-head", timestamp));
+    let finishReply!: () => void;
+    current.reply.mockImplementationOnce(() => new Promise<void>((resolve) => { finishReply = resolve; }));
+    const command = current.onMessageCb(makeMsg("/help"));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    finishReply();
+    await command;
+    await current.onMessageCb(wireMsg("tail", "split-tail", new Date(timestamp.getTime() + 100)));
+    boundary("batch:end");
+    await vi.advanceTimersByTimeAsync(299);
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pi.sendUserMessage).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(head + "tail"), { deliverAs: "followUp" });
+  });
+
+  it("SDK 同批第 21 条到达前即使暂停也不提前派发", async () => {
+    vi.useFakeTimers();
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const current = bot();
+    const boundary = (event: string) => current.on.mock.calls.find(([name]: [string]) => name === event)?.[1]();
+    boundary("batch:start");
+    for (let i = 0; i < 20; i++) await current.onMessageCb(wireMsg(`old ${i}`, `slow-${i}`, old()));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    await current.onMessageCb(wireMsg("last", "slow-20", old()));
+    boundary("batch:end");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(pi.sendMessage).toHaveBeenCalledOnce();
+  });
+
+  it("> 20 条整批转存 TUI + 一条 [bridge] 通知，零回复", async () => {
+    vi.useFakeTimers();
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const onMsg = bot().onMessageCb;
+
+    for (let i = 0; i < 21; i++) {
+      await onMsg(wireMsg(`old ${i}`, `o${i}`, old()));
+    }
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+
+    expect(pi.sendMessage).toHaveBeenCalledTimes(1);
+    const transferred = pi.sendMessage.mock.calls[0]![0];
+    expect(transferred.customType).toBe("wechat-backlog");
+    expect(transferred.display).toBe(true);
+    expect(pi.sendMessage.mock.calls[0]![1]).toEqual({ triggerTurn: false });
+
+    const notices = replyTexts().filter((t) => t.includes("20 条上限"));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.startsWith("[bridge] ")).toBe(true);
+    expect(
+      h.logCalls.some((c) => c.event === "backlog overflow — archived"),
+    ).toBe(true);
+  });
+
+  it("归档正文仅所有者可读写，并且不删除既有文件", async () => {
+    vi.useFakeTimers();
+    const { unlink } = await import("node:fs/promises");
+    vi.mocked(unlink).mockClear();
+    vi.mocked(writeFile).mockClear();
+
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const onMsg = bot().onMessageCb;
+
+    for (let i = 0; i < 21; i++) {
+      await onMsg(wireMsg(`old ${i}`, `k${i}`, old()));
+    }
+    await vi.advanceTimersByTimeAsync(500);
+
+    const archive = vi.mocked(writeFile).mock.calls.find(([path]) => String(path).includes("wechat-backlog-"));
+    expect(archive?.[2]).toMatchObject({ mode: 0o600, flag: "wx", flush: true });
+    expect(vi.mocked(unlink).mock.calls.every(([path]) => String(path).endsWith(".lock.gate"))).toBe(true);
+  });
+  it("归档失败不落去重键，微信只报失败", async () => {
+    vi.useFakeTimers();
+    const { writeFile } = await import("node:fs/promises");
+    vi.mocked(appendFile).mockClear();
+
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    // 只让积压归档写盘失败（锁文件与配置写盘仍走正常路径）。按路径判定比
+    // mockImplementationOnce 稳：后者会被首条消息配对时 saveUser 的 writeFile 先消耗掉，
+    // 归档反而写成功了。
+    vi.mocked(writeFile).mockImplementation((async (target: unknown) => {
+      if (String(target).includes("wechat-backlog-")) {
+        throw new Error("disk full");
+      }
+    }) as never);
+    const onMsg = bot().onMessageCb;
+    pi.sendMessage.mockImplementation(() => {
+      throw new Error("tui down");
+    });
+
+    for (let i = 0; i < 21; i++) {
+      await onMsg(wireMsg(`old ${i}`, `x${i}`, old()));
+    }
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    // 两条出路都失败：这批报文既没归档也没进 TUI，绝不能记成「见过」。
+    const seenWrites = vi
+      .mocked(appendFile)
+      .mock.calls.filter((c) => String(c[0]).endsWith("wechat-seen.jsonl"));
+    expect(seenWrites).toHaveLength(0);
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+    expect(replyTexts()).toEqual([expect.stringContaining("归档失败，未转存")]);
+    expect(h.logCalls.some((c) => c.event === "backlog archive write failed")).toBe(true);
+    // writeFile 的 mock 跨用例共享：恢复成空实现，别波及后面的用例。
+    vi.mocked(writeFile).mockImplementation(async () => {});
+  });
+
+  it("转存期间断开：已取出的逻辑消息不再派发，并撤销去重键", async () => {
+    vi.useFakeTimers();
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const onMsg = bot().onMessageCb;
+
+    for (let i = 0; i < 21; i++) {
+      await onMsg(wireMsg(`old ${i}`, `d${i}`, old()));
+    }
+    // 一条实时消息：flush 时进 dispatch（不在 overflow 里），用来验证「已取出但未派发」。
+    await onMsg(wireMsg("fresh", "f1", new Date()));
+    // 转存的最后一步是给微信回执：就在这一步里断开（shutdownBot 会 bot=null / groups.reset()）。
+    let shutdown: Promise<void> | undefined;
+    bot().reply.mockImplementationOnce(async () => {
+      shutdown = fire(handlers, "session_shutdown", {}, ctx);
+    });
+
+    await vi.advanceTimersByTimeAsync(500);
+    await shutdown;
+
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(
+      h.logCalls.some(
+        (c) =>
+          c.event === "inbound buffer dropped — bridge not connected" &&
+          c.data?.reason === "flush-after-transfer" &&
+          c.data?.pendingPackets === 1,
+      ),
+    ).toBe(true);
+
+    // 这批已被 flush 取出、不在 groups 缓冲里，撤销去重键必须由调用点自己做：
+    // 同进程重连后平台重投同一条报文，必须仍然被处理（否则既没派发也没回复就静默消失）。
+    await commands.get("wechat")!.handler(undefined, ctx);
+    await bot().onMessageCb(wireMsg("fresh", "f1", new Date()));
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(
+      h.logCalls.some((c) => c.event === "message dropped — duplicate"),
+    ).toBe(false);
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("断连时队列里未派发的 turn 也撤销去重键：媒体消息重投仍会被处理", async () => {
+    // 媒体 turn 没有 turnId、从不进 journal，队列被清空后只有平台重投能救回它。
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const voice = (clientId: string) =>
+      wireMsg("hi", clientId, new Date(), {
+        type: "voice",
+        voices: [{ text: "hi" }],
+      });
+
+    // 第一条在飞行中，第二条排在 pendingTurns 里。
+    await bot().onMessageCb(voice("m1"));
+    await bot().onMessageCb(voice("m2"));
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+    // 断连：队列被清空，去重键必须一并撤销（否则重连后的重投会被当成重复）。
+    await fire(handlers, "session_shutdown", {}, ctx);
+
+    await commands.get("wechat")!.handler(undefined, ctx);
+    await bot().onMessageCb(voice("m2"));
+
+    expect(
+      h.logCalls.some((c) => c.event === "message dropped — duplicate"),
+    ).toBe(false);
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("断连丢弃的报文撤销去重键：同进程重连后平台重投仍会被处理", async () => {
+    vi.useFakeTimers();
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const old = new Date(Date.now() - 5 * 60_000);
+
+    // 一条积压消息：进归组缓冲，尚未派发。
+    await bot().onMessageCb(wireMsg("old", "discard1", old));
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+
+    // 断连：缓冲被丢弃，去重键必须一并撤销（否则下面那次重投会被当成重复）。
+    await fire(handlers, "session_shutdown", {}, ctx);
+    expect(
+      h.logCalls.some((c) => c.event === "inbound buffer discarded on shutdown"),
+    ).toBe(true);
+
+    // 同进程重连（Disconnect → Connect），平台重投同一条报文。
+    await commands.get("wechat")!.handler(undefined, ctx);
+    await bot().onMessageCb(wireMsg("old", "discard1", old));
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(
+      h.logCalls.some((c) => c.event === "message dropped — duplicate"),
+    ).toBe(false);
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("派发进行中到达的实时消息不插队：仍排在未派发的积压条目之后", async () => {
+    vi.useFakeTimers();
+    vi.mocked(appendFile).mockClear();
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const onMsg = bot().onMessageCb;
+
+    // 两条积压：进归组缓冲，等 300ms 空闲窗口收束。
+    await onMsg(wireMsg("old-0", "q0", old()));
+    await onMsg(wireMsg("old-1", "q1", old()));
+
+    // 卡住第一条的 typing 请求：派发循环停在这里，正是「批次在途」的那个窗口。
+    let releaseTyping!: () => void;
+    bot().sendTyping.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseTyping = resolve;
+        }),
+    );
+    await vi.advanceTimersByTimeAsync(500);
+
+    // 批次仍在派发中：此刻到达的实时消息必须暂存，不能立刻派发（否则回复乱序）。
+    await onMsg(wireMsg("now", "q2", new Date()));
+    expect(
+      h.logCalls.some(
+        (c) => c.event === "dispatch deferred — group batch in flight",
+      ),
+    ).toBe(true);
+
+    releaseTyping();
+    await vi.advanceTimersByTimeAsync(500);
+
+    // journal 的准入顺序即回复顺序：积压在先，实时消息最后。
+    const admittedOrder = vi
+      .mocked(appendFile)
+      .mock.calls.filter((c) => String(c[0]).endsWith("wechat-journal.jsonl"))
+      .map((c) => JSON.parse(String(c[1])))
+      .filter((entry) => entry?.kind === "admitted" && !entry.buffered)
+      .map((entry) => String(entry.text).slice(0, 5));
+    expect(admittedOrder).toEqual(["old-0", "old-1", "now"]);
+  });
+
+  it("断开后不让旧批次跨入新连接，并等待在途下载退出", async () => {
+    vi.useFakeTimers();
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const oldBot = bot();
+    let finishDownload!: () => void;
+    oldBot.download = vi.fn(() => new Promise<void>((resolve) => { finishDownload = resolve; }));
+    await oldBot.onMessageCb(wireMsg("[image]", "old-image", old(), { type: "image" }));
+    await vi.advanceTimersByTimeAsync(350);
+    const shutdown = fire(handlers, "session_shutdown", {}, ctx);
+    const reconnect = commands.get("wechat")!.handler(undefined, ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.bots).toHaveLength(1);
+    finishDownload();
+    await Promise.all([shutdown, reconnect]);
+    expect(h.bots).toHaveLength(2);
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+  });
+
+  it("批次在途时归组定时器再次到期不会插进第二批（重入保护）", async () => {
+    vi.useFakeTimers();
+    vi.mocked(appendFile).mockClear();
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const onMsg = bot().onMessageCb;
+
+    await onMsg(wireMsg("b-0", "r0", old()));
+    await onMsg(wireMsg("b-1", "r1", old()));
+
+    let releaseTyping!: () => void;
+    bot().sendTyping.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseTyping = resolve;
+        }),
+    );
+    await vi.advanceTimersByTimeAsync(500); // 批次开始派发，卡在第一条
+
+    // 批次在途时又来一条积压：它的窗口到期会触发第二轮 flush（若不拦，会插到 b-1 前面）。
+    await onMsg(wireMsg("b-2", "r2", old()));
+    await vi.advanceTimersByTimeAsync(500);
+
+    releaseTyping();
+    await vi.advanceTimersByTimeAsync(1000);
+
+    const admittedOrder = vi
+      .mocked(appendFile)
+      .mock.calls.filter((c) => String(c[0]).endsWith("wechat-journal.jsonl"))
+      .map((c) => JSON.parse(String(c[1])))
+      .filter((entry) => entry?.kind === "admitted" && !entry.buffered)
+      .map((entry) => String(entry.text).slice(0, 3));
+    expect(admittedOrder).toEqual(["b-0", "b-1", "b-2"]);
+  });
+});
+
+describe("SDK 会话恢复", () => {
+  it.each(["cleanup pending", "cleanup complete", "disconnect"])("恢复前到达的报文：%s", async (state) => {
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const b = bot();
+    const emit = (name: string) => b.on.mock.calls.find(([event]: [string]) => event === name)![1]();
+    let release!: () => void;
+    let entered!: () => void;
+    const typingEntered = new Promise<void>((resolve) => { entered = resolve; });
+    b.sendTyping.mockImplementationOnce(() => {
+      entered();
+      return new Promise<void>((resolve) => { release = resolve; });
+    });
+    const old = b.onMessageCb(wireMsg("old", "old-session", new Date()));
+    await typingEntered;
+    emit("session:expired");
+    try {
+      if (state !== "cleanup pending") {
+        release();
+        await old;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      const incoming = b.onMessageCb(wireMsg("during recovery", "during-recovery", new Date()));
+      if (state === "disconnect") {
+        await fire(handlers, "session_shutdown", {}, ctx);
+        await incoming;
+        expect(pi.sendUserMessage).not.toHaveBeenCalled();
+        expect(h.logCalls.some((c) => c.event === "message dropped — bridge not connected")).toBe(true);
+      } else {
+        // 和旧会话清理是否完成无关，报文都得等到恢复后再准入。
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(pi.sendUserMessage).not.toHaveBeenCalled();
+        emit("session:restored");
+        release();
+        await Promise.all([old, incoming]);
+        expect(pi.sendUserMessage).toHaveBeenCalledExactlyOnceWith(
+          expect.stringContaining("during recovery"), { deliverAs: "followUp" },
+        );
+      }
+    } finally {
+      release();
+      await old;
+    }
+  });
+});
+
+describe("单例锁（ADR-0017）", () => {
+  it("同一进程的第二个扩展实例不创建传输", async () => {
+    const first = makeFakePi();
+    const second = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(first.pi, first.commands, ctx);
+    await connect(second.pi, second.commands, ctx);
+    expect(h.bots).toHaveLength(1);
+    await fire(first.handlers, "session_shutdown", {}, ctx);
+    await second.commands.get("wechat")!.handler(undefined, ctx);
+    expect(h.bots).toHaveLength(2);
+  });
+
+  it("SDK 的 start 尚未收尾时保持关停状态和单例锁", async () => {
+    const { rename, unlink } = await import("node:fs/promises");
+    vi.mocked(unlink).mockClear();
+    let lock = "";
+    const originalRead = vi.mocked(readFile).getMockImplementation()!;
+    vi.mocked(readFile).mockImplementation((async (path: string) => {
+      if (String(path).endsWith(".lock") && lock) return lock;
+      return (originalRead as (path: string) => Promise<unknown>)(path);
+    }) as never);
+    vi.mocked(rename).mockImplementationOnce(async (source) => {
+      lock = String(vi.mocked(writeFile).mock.calls.find(([path]) => path === source)?.[1] ?? "");
+    });
+    let finishSdk!: () => void;
+    h.onStart = () => new Promise<void>((resolve) => { finishSdk = resolve; });
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    ctx.ui.select.mockResolvedValue("Disconnect");
+    const stopping = commands.get("wechat")!.handler(undefined, ctx);
+    await Promise.resolve();
+    try {
+      expect(bot().stop).toHaveBeenCalled();
+      expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("wechat", "wechat stopping");
+      expect(vi.mocked(unlink).mock.calls.some(([path]) => String(path).endsWith(".lock"))).toBe(false);
+    } finally {
+      finishSdk();
+      await stopping;
+    }
+    expect(vi.mocked(unlink).mock.calls.some(([path]) => String(path).endsWith(".lock"))).toBe(true);
+  });
+
+  it("锁被别的进程持有 → 拒绝连接并提示锁文件路径", async () => {
+    vi.mocked(readFile).mockImplementation(async (path: any) => {
+      if (String(path).endsWith(".lock")) {
+        return JSON.stringify({
+          version: 1,
+          pid: process.ppid,
+          birthId: null,
+          startedAt: "2026-08-24T00:00:00.000Z",
+        });
+      }
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    });
+
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    expect(h.bots).toHaveLength(0);
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("锁文件"),
+      "error",
+    );
+    expect(h.logCalls.some((c) => c.event === "bridge lock refused")).toBe(true);
+  });
+});
+
+describe("来源判定按 claim 而非文本（ADR-0016）", () => {
+  it("本地输入即使以 [wechat] 开头也不加 system prompt 后缀", async () => {
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    await fire(handlers, "input", { source: "interactive", text: "[wechat] 粘的" }, ctx);
+    const beforeStart = handlers.get("before_agent_start")![0]!;
+    const result = await beforeStart(
+      { prompt: "[wechat] 粘的", systemPrompt: "S" },
+      ctx,
+    );
+    expect(result).toBeUndefined();
+  });
+
+  it("派发重试窗口内的本地输入不被误判成渠道输入（claim 在重试前就撤）", async () => {
+    vi.useFakeTimers();
+    // /status 默认关闭，面板里打开后才会执行（adr/0007）——用它读回当前 run 归属。
+    vi.mocked(readFile).mockImplementation(async (path: any) =>
+      String(path).endsWith("wechatbot.json")
+        ? JSON.stringify({ commands: { status: "on", help: "on" } })
+        : Promise.reject(Object.assign(new Error("ENOENT"), { code: "ENOENT" })),
+    );
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    await fire(handlers, "session_start", {}, ctx); // 配置在 session_start 才载入
+
+    // 第一次 sendUserMessage 失败：桥进入 sleep 后重试，这期间 claim 必须已经撤掉。
+    pi.sendUserMessage.mockImplementationOnce(() => {
+      throw new Error("busy");
+    });
+    // 不能 await onMsg：它要等重试跑完才 resolve，而重试在等定时器。
+    const inflight = bot().onMessageCb(wireMsg("hello", "claim1", new Date()));
+    await vi.advanceTimersByTimeAsync(1); // 让第一次 attempt 抛出、进入重试 sleep
+
+    // 重试等待期间本地用户在 TUI 里敲了一行：它消费到的必须是「没有 claim」的状态。
+    await fire(handlers, "input", { source: "interactive", text: "本地" }, ctx);
+    await bot().onMessageCb(makeMsg("/status"));
+    expect(replyTexts().join("\n")).toContain("Origin: local-input");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await inflight;
+  });
+
+  it("run 结束后残留的 claim 归零：随后的一次本地输入不被判成渠道输入（adr/0016）", async () => {
+    // pi.sendUserMessage 是发后不管：prompt 内部失败（compaction 进行中 / 无模型）时
+    // 既不会让派发侧 await 抛，也不会发出 input 事件核销 claim。这里用「永不发 input
+    // 事件」的替身复现这个残留，再由 agent_settled 收口。
+    vi.mocked(readFile).mockImplementation(async (path: any) =>
+      String(path).endsWith("wechatbot.json")
+        ? JSON.stringify({ commands: { status: "on", help: "on" } })
+        : Promise.reject(Object.assign(new Error("ENOENT"), { code: "ENOENT" })),
+    );
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    await fire(handlers, "session_start", {}, ctx); // 配置在 session_start 才载入
+
+    await bot().onMessageCb(wireMsg("hello", "claim2", new Date()));
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1); // claim 已打入、未核销
+
+    await fire(
+      handlers,
+      "agent_end",
+      { messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }] }] },
+      ctx,
+    );
+    await fire(handlers, "agent_settled", {}, ctx);
+
+    // 紧接着本地用户在 TUI 里敲了一行：它消费到的必须是「没有 claim」的状态。
+    await fire(handlers, "input", { source: "interactive", text: "本地" }, ctx);
+
+    await bot().onMessageCb(makeMsg("/status"));
+    expect(replyTexts().join("\n")).toContain("Origin: local-input");
+  });
+
+  it("pi 本地繁忙期间仅排队，空闲后才提交微信 turn", async () => {
+    vi.useFakeTimers();
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx({ isIdle: vi.fn(() => false) });
+    await connect(pi, commands, ctx);
+    await bot().onMessageCb(makeMsg("remote"));
+    await vi.advanceTimersByTimeAsync(400);
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    ctx.isIdle.mockReturnValue(true);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(pi.sendUserMessage).toHaveBeenCalledOnce();
+  });
+
+  it.each(["interactive input", "settlement", "timeout"])("未确认派发经 %s 结束时只回一次失败，不回传本地回复", async (end) => {
+    vi.useFakeTimers();
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    pi.sendUserMessage.mockImplementationOnce(() => {});
+    const remote = wireMsg("remote", "rejected", new Date());
+    await bot().onMessageCb(remote);
+    bot().reply.mockClear();
+    if (end === "interactive input") {
+      await fire(handlers, "input", { source: "interactive", text: "[wechat] local" }, ctx);
+      expect(await handlers.get("before_agent_start")![0]!({ prompt: "[wechat] local", systemPrompt: "S" }, ctx)).toBeUndefined();
+    }
+    if (end === "timeout") await vi.advanceTimersByTimeAsync(6_000);
+    await fire(handlers, "agent_end", { messages: [{ role: "assistant", content: [{ type: "text", text: "local reply" }] }] }, ctx);
+    await fire(handlers, "agent_settled", {}, ctx);
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(bot().reply.mock.calls).toEqual([[remote, expect.stringContaining("[bridge] 消息处理失败")]]);
+  });
+
+  it.each([true, false])("匹配 input 后等待启动前压缩（pi 报空闲：%s）", async (isIdle) => {
+    vi.useFakeTimers();
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    pi.sendUserMessage.mockImplementationOnce(() => {});
+    const remote = wireMsg("slow preflight", "slow-preflight", new Date());
+    await bot().onMessageCb(remote);
+    const text = pi.sendUserMessage.mock.calls[0]![0];
+    await fire(handlers, "input", { source: "extension", text }, ctx);
+    ctx.isIdle.mockReturnValue(isIdle);
+    await fire(handlers, "session_before_compact", { reason: "threshold", signal: new AbortController().signal }, ctx);
+    bot().reply.mockClear();
+    await vi.advanceTimersByTimeAsync(6_000);
+    await fire(handlers, "session_compact", {}, ctx);
+    const result = await handlers.get("before_agent_start")![0]!({ prompt: text, systemPrompt: "S" }, ctx);
+    expect(result?.systemPrompt).toContain("came from WeChat");
+    await fire(handlers, "agent_end", { messages: [{ role: "assistant", content: [{ type: "text", text: "remote reply" }] }] }, ctx);
+    await fire(handlers, "agent_settled", {}, ctx);
+    expect(bot().reply.mock.calls).toEqual([[remote, "remote reply"]]);
+  });
+
+  it("匹配 input 后若 pi 仍空闲且没有开始，仍回报失败", async () => {
+    vi.useFakeTimers();
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    pi.sendUserMessage.mockImplementationOnce(() => {});
+    const remote = wireMsg("no model", "preflight-failed", new Date());
+    await bot().onMessageCb(remote);
+    await fire(handlers, "input", { source: "extension", text: pi.sendUserMessage.mock.calls[0]![0] }, ctx);
+    bot().reply.mockClear();
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(bot().reply.mock.calls).toEqual([[remote, expect.stringContaining("[bridge] 消息处理失败")]]);
+  });
+
+  it("已核销的微信 claim 附加渠道提示", async () => {
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    pi.sendUserMessage.mockImplementationOnce(() => {});
+    await bot().onMessageCb(makeMsg("hi"));
+    const text = pi.sendUserMessage.mock.calls[0]![0];
+    await fire(handlers, "input", { source: "extension", text }, ctx);
+
+    const beforeStart = handlers.get("before_agent_start")![0]!;
+    const result = await beforeStart({ prompt: text, systemPrompt: "S" }, ctx);
+    expect(result.systemPrompt).toContain("came from WeChat");
+  });
+
+  it("/status 展示当前 run 归属", async () => {
+    // /status 默认关闭，面板里打开后才会执行（adr/0007）。
+    vi.mocked(readFile).mockImplementation(async (path: any) =>
+      String(path).endsWith("wechatbot.json")
+        ? JSON.stringify({ commands: { status: "on", help: "on" } })
+        : Promise.reject(Object.assign(new Error("ENOENT"), { code: "ENOENT" })),
+    );
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    await fire(handlers, "session_start", {}, ctx); // 配置在 session_start 才载入
+    await fire(handlers, "input", { source: "interactive" }, ctx);
+    await bot().onMessageCb(makeMsg("/status"));
+    expect(replyTexts().join("\n")).toContain("Origin: local-input");
+  });
+});
+
+// ── 去重落盘的覆盖范围（ADR-0015 回归）────────────────────────────────
+// 三条都不进 journal 或有独立的回放来源，落盘点必须显式覆盖，否则「崩溃/重登后不重复回复」
+// 只在最省事的那条路径上成立。
+
+describe("去重落盘覆盖媒体 / 命令 / 回放（ADR-0015）", () => {
+  function seenWrites(): any[][] {
+    return vi
+      .mocked(appendFile)
+      .mock.calls.filter((c) => String(c[0]).endsWith("wechat-seen.jsonl"));
+  }
+
+  it("媒体 turn（无 turnId、不进 journal）结算后也落去重键", async () => {
+    vi.mocked(appendFile).mockClear();
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    // 语音带转写：buildPiContent 不下载、直接给文本，但 type !== "text"，所以不写 journal。
+    await bot().onMessageCb(
+      wireMsg("hi", "media1", new Date(), {
+        type: "voice",
+        voices: [{ text: "hi" }],
+      }),
+    );
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(seenWrites()).toHaveLength(0);
+
+    await fire(
+      handlers,
+      "agent_end",
+      { messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }] }] },
+      ctx,
+    );
+    await fire(handlers, "agent_settled", {}, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(seenWrites()).toHaveLength(1);
+    expect(String(seenWrites()[0]![1])).toContain("media1");
+  });
+
+  it("媒体 turn 回复发送失败时不落盘，留给平台重投", async () => {
+    vi.mocked(appendFile).mockClear();
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    // 欢迎语也走 reply：一律失败才能保证「回复没送到」这条路径被真正触发。
+    bot().reply.mockRejectedValue(new Error("send failed"));
+
+    await bot().onMessageCb(
+      wireMsg("hi", "media2", new Date(), {
+        type: "voice",
+        voices: [{ text: "hi" }],
+      }),
+    );
+    await fire(
+      handlers,
+      "agent_end",
+      { messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }] }] },
+      ctx,
+    );
+    await fire(handlers, "agent_settled", {}, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(seenWrites()).toHaveLength(0);
+    await bot().onMessageCb(wireMsg("hi", "media2", new Date(), {
+      type: "voice", voices: [{ text: "hi" }],
+    }));
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("skill / prompt 命令：turn 派发前不落盘，结算后才落盘", async () => {
+    vi.mocked(appendFile).mockClear();
+    const { pi, handlers, commands } = makeFakePi();
+    // 让 /skill:demo 被认成插件命令（source !== "extension" → 展开成普通 turn）。
+    pi.getCommands.mockImplementation(() => [
+      { name: "wechat", description: "", source: "extension", sourceInfo: { path: "/x/src/index.ts" } },
+      { name: "skill:demo", description: "", source: "skill" },
+    ]);
+    // 穿透命令默认关闭（adr/0007）：面板里打开 skill:demo 才会真的展开成 turn。
+    vi.mocked(readFile).mockImplementation(async (path: any) =>
+      String(path).endsWith("wechatbot.json")
+        ? JSON.stringify({ commands: { "skill:demo": "on" } })
+        : Promise.reject(Object.assign(new Error("ENOENT"), { code: "ENOENT" })),
+    );
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    await fire(handlers, "session_start", {}, ctx); // pluginSources 在 session_start 载入
+    const onMsg = bot().onMessageCb;
+
+    // 先占住 in-flight，让后续命令只能排队（模拟「命令压在队列里时崩溃」）。
+    await onMsg(wireMsg("first", "c0", new Date()));
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+    await onMsg(wireMsg("/skill:demo", "skill1", new Date()));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // 还没派发 → 绝不能落盘（提前落盘会让崩溃后平台重投被误判成重复）。
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(
+      seenWrites().some((c) => String(c[1]).includes("skill1")),
+    ).toBe(false);
+
+    // 结算第一条 turn → 落它的键，并把排队的 skill turn 派发出去。
+    await fire(
+      handlers,
+      "agent_end",
+      { messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }] }] },
+      ctx,
+    );
+    await fire(handlers, "agent_settled", {}, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(
+      seenWrites().some((c) => String(c[1]).includes("c0")),
+    ).toBe(true);
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+    expect(
+      seenWrites().some((c) => String(c[1]).includes("skill1")),
+    ).toBe(false); // 已派发、尚未结算 → 仍不落盘
+
+    // skill turn 结算后才落盘。
+    await fire(
+      handlers,
+      "agent_end",
+      { messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }] }] },
+      ctx,
+    );
+    await fire(handlers, "agent_settled", {}, ctx);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(
+      seenWrites().some((c) => String(c[1]).includes("skill1")),
+    ).toBe(true);
+  });
+
+  it("重连从持久暂存恢复拆包，不依赖平台重投", async () => {
+    vi.useFakeTimers();
+    vi.mocked(appendFile).mockClear();
+    const first = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(first.pi, first.commands, ctx);
+    const now = Date.now();
+    await bot().onMessageCb(wireMsg("h".repeat(4500), "head", new Date(now)));
+    await bot().onMessageCb(wireMsg("TAIL", "tail", new Date(now + 100)));
+    const saved = vi.mocked(appendFile).mock.calls.filter(([path]) => String(path).endsWith("wechat-journal.jsonl"))
+      .map(([, line]) => String(line)).join("");
+    expect(first.pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(saved).toContain('"buffered":true');
+    await fire(first.handlers, "session_shutdown", {}, ctx);
+    vi.mocked(readFile).mockImplementation(async (path) => String(path).endsWith("wechat-journal.jsonl") ? saved : ENOENT());
+    const second = makeFakePi();
+    await connect(second.pi, second.commands, ctx);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(second.pi.sendUserMessage).toHaveBeenCalledOnce();
+    expect(second.pi.sendUserMessage.mock.calls[0][0]).toContain(`${"h".repeat(4500)}TAIL`);
+  });
+
+  it("回放沿用 journal 里存的报文身份：同一次重连里的平台重投被丢弃", async () => {
+    vi.mocked(appendFile).mockClear();
+    vi.mocked(readFile).mockImplementation(async (path: any) => {
+      const p = String(path);
+      if (p.endsWith("wechat-journal.jsonl")) {
+        return (
+          JSON.stringify({
+            kind: "admitted",
+            turnId: "t1",
+            userId: "user1",
+            text: "replayed hello",
+            type: "text",
+            contextToken: "ct",
+            timestamp: "",
+            clientIds: ["replayed1"],
+          }) + "\n"
+        );
+      }
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    });
+
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1); // 回放派发
+
+    // 平台在同一次重连里重投同一条报文（去重键来自 journal，不是 raw）。
+    await bot().onMessageCb(wireMsg("replayed hello", "replayed1", new Date()));
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(
+      h.logCalls.some((c) => c.event === "message dropped — duplicate"),
+    ).toBe(true);
+
+    vi.mocked(readFile).mockImplementation(async () => {
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    });
+  });
+
+  it("去重键在启动轮询前就位：首轮 poll 投回的重投报文不会与回放各回一条（adr/0015）", async () => {
+    vi.mocked(readFile).mockImplementation(async (path: any) => {
+      const p = String(path);
+      if (p.endsWith("wechat-journal.jsonl")) {
+        return (
+          JSON.stringify({
+            kind: "admitted",
+            turnId: "t1",
+            userId: "user1",
+            text: "replayed hello",
+            type: "text",
+            contextToken: "ct",
+            timestamp: "",
+            clientIds: ["replayed1"],
+          }) + "\n"
+        );
+      }
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    });
+    // bot.start() 一进轮询就把那条报文重投回来。若去重键要等回放循环才记住，
+    // 这条会走正常派发，与随后回放的同一个 turn 撞成两条回复。
+    h.onStart = async () => {
+      await bot().onMessageCb(wireMsg("replayed hello", "replayed1", new Date()));
+    };
+
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1); // 只有回放那一次
+    expect(
+      h.logCalls.some((c) => c.event === "message dropped — duplicate"),
+    ).toBe(true);
+
+    vi.mocked(readFile).mockImplementation(async () => {
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    });
   });
 });

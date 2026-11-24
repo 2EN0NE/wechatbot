@@ -8,7 +8,8 @@ import {
   withWechatPrefix,
   piContentToText,
   foldQueuedTurns,
-  isWechatPrompt,
+  mergeSplitContents,
+  withTimeLine,
   systemPromptSuffix,
   formatTokens,
   textPreviewFor,
@@ -212,20 +213,70 @@ describe("withWechatPrefix", () => {
   });
 });
 
-describe("isWechatPrompt", () => {
-  it("detects the wechat prefix", () => {
-    expect(isWechatPrompt("[wechat] hello")).toBe(true);
+describe("withTimeLine", () => {
+  it("inserts the marker right after the wechat prefix", () => {
+    expect(withTimeLine("[wechat] hello", "2026-08-24 21:10:03 +08:00")).toBe(
+      "[wechat] [2026-08-24 21:10:03 +08:00] hello",
+    );
   });
 
-  it("ignores leading whitespace", () => {
-    expect(isWechatPrompt("  [wechat] hello")).toBe(true);
+  it("prepends the marker when there is no prefix", () => {
+    expect(withTimeLine("hello", "2026-08-24 21:10:03 +08:00")).toBe(
+      "[2026-08-24 21:10:03 +08:00] hello",
+    );
   });
 
-  it("rejects non-wechat prompts", () => {
-    expect(isWechatPrompt("hello")).toBe(false);
+  it("keeps the marker after a bare prefix (withWechatPrefix 的非 text 首块分支)", () => {
+    expect(withTimeLine("[wechat]", "T")).toBe("[wechat] [T]");
+  });
+
+  it("is a no-op when the injector was throttled", () => {
+    expect(withTimeLine("[wechat] hello", null)).toBe("[wechat] hello");
+  });
+
+  it("marks the first text block of a multi-block content", () => {
+    const content = [
+      { type: "text" as const, text: "[wechat] look" },
+      { type: "image" as const, data: "abc", mimeType: "image/jpeg" },
+    ];
+    const marked = withTimeLine(content, "T");
+    expect(marked).toEqual([
+      { type: "text", text: "[wechat] [T] look" },
+      { type: "image", data: "abc", mimeType: "image/jpeg" },
+    ]);
   });
 });
 
+describe("mergeSplitContents", () => {
+  it("joins text-only chunks with no separator (拆包是连续切分)", () => {
+    expect(mergeSplitContents(["aaa", "bbb"])).toBe("aaabbb");
+  });
+
+  it("不改变跨切割点的内容：URL 不会被换行截断", () => {
+    expect(mergeSplitContents(["https://example.com/a?", "x=1&y=2"])).toBe(
+      "https://example.com/a?x=1&y=2",
+    );
+  });
+
+  it("returns a single chunk untouched", () => {
+    expect(mergeSplitContents(["[wechat] x"])).toBe("[wechat] x");
+  });
+
+  it("flattens chunks that carry non-text blocks", () => {
+    const merged = mergeSplitContents([
+      "head",
+      [{ type: "image", data: "abc", mimeType: "image/jpeg" }],
+    ]);
+    expect(merged).toEqual([
+      { type: "text", text: "head" },
+      { type: "image", data: "abc", mimeType: "image/jpeg" },
+    ]);
+  });
+
+  it("returns empty string for no chunks", () => {
+    expect(mergeSplitContents([])).toBe("");
+  });
+});
 describe("systemPromptSuffix", () => {
   it("adds the wechat-origin line for wechat turns", () => {
     const suffix = systemPromptSuffix(true);

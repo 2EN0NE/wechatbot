@@ -25,7 +25,7 @@
     "extensions": ["./src/index.ts"]
   },
   "dependencies": {
-    "@wechatbot/wechatbot": "^2.0.1",
+    "@wechatbot/wechatbot": "^2.3.0",
     "qrcode-terminal": "^0.12.0"
   },
   "peerDependencies": {

@@ -14,6 +14,10 @@ export type BotEventMap = {
   'session:expired': []
   /** Fired when re-login completes after session expiry. */
   'session:restored': [credentials: Credentials]
+  /** 开始投递一次拉取得到的报文，早于任何中间件或 handler。 */
+  'batch:start': []
+  /** 本批投递结束；异常或关停也会与 batch:start 配对。 */
+  'batch:end': []
   /** Fired when the long-poll loop starts. */
   'poll:start': []
   /** Fired when the long-poll loop stops. */

@@ -28,7 +28,9 @@ pi -e npm:@wechatbot/pi-agent
 
 ```bash
 git clone https://github.com/corespeed-io/wechatbot
-cd wechatbot/pi-agent && npm install
+cd wechatbot
+(cd nodejs && npm ci && npm run build)
+cd pi-agent && npm install --no-save ../nodejs
 
 # 直接加载
 pi -e ./src/index.ts
@@ -145,12 +147,23 @@ agent 需要把文件（图片 / 视频 / 文档）发回微信时，调用 `wec
 - **优雅退出**：会话关闭时完整等待轮询停止 + `notifyStop` 完成。
 - **状态可观测**：pi 状态栏显示 connected / processing +N queued / error，含排队计数。
 - **媒体收发**：图片作为视觉输入、语音转写、文件 / 视频落盘后告知 pi 路径；回复自动剥离 markdown。
+- **重投去重**：同一报文（`client_id`）第二次投递直接丢弃，崩溃/重登后不会重复回复（记录落盘，跨重启有效）。落盘时机是「报文真的处理完」（turn 结算 / 命令处理完 / 积压转存**成功**），所以派发前崩溃的那条不会被误判成重复，平台重投后仍会处理一次。
+- **拆包合并**：一条超过平台长度上限（约 6000 字符）的消息被切成多段时，合并成一个轮次、只回一条。
+- **离线积压**：重连后补回的历史消息逐条回复；超过 20 条（按逻辑消息数算，一条被拆包的长文只算一条）则整批转存到 pi 终端 + 微信侧只推一条 `[bridge]` 通知，不逐条刷屏。
+- **单例锁**：同一时刻只允许一个 pi 进程使用微信桥，第二个进程会被明确拒绝（避免双 poll 互相推进游标导致静默丢消息）。同进程内也不会起第二份传输：连接流程（含 QR 扫码等待）中再执行 `/wechat` 会被直接拒绝，提示「正在连接中」（`connect ignored — already connecting`）；只有 `/new` 之后的新实例才会接管自己的残锁。
+- **时间行**：远端消息进入 prompt 时带 `[YYYY-MM-DD HH:mm:ss +08:00]`，模型能判断「这是几小时前发的」；同一会话 60 秒内只带一次。边界：一次重连投回的积压是连续派发的，所以那一批里**只有第一条**带时间行（其余落在同一个节流窗口内，见 `docs/adr/0016`）。
+
+积压的 20 条上限按归组窗口计数：同一 SDK 投递批次不受命令或 IO 延迟截断，批次结束后再等 300ms。`/stop` 只中止活动轮次，并把发命令时已排队的轮次折入下一条普通消息；未归组的报文照常处理。
 
 ## 日志
 
 桥接日志写到文件 `~/.pi/logs/wechat_<YYYYMMDD>.log`（不刷 TUI），格式 `ISO时间戳 LEVEL [context] 消息 {json}`。
 
 记录内容：消息接收（含 ≤80 字符脱敏预览）、命令识别、桥未连接时丢弃消息（warn）、`sendUserMessage` 失败、回复结果、连接 / 断开 / session 过期 / SDK 错误，以及 journal 的准入与结算（`journal admitted` / `journal settled`，带 turnId 与排队深度）、队列深度跨越阈值（`queued turns rising` / `queued turns drained`）、回放（`replayed turn from journal`）。
+消息完整性相关的新增事件：`message dropped — duplicate`（重投被丢弃）、`inbound message buffered`（进入拆包/积压窗口，data 带 `splitChunks / backlog / ready`）、`split batch merged`（拆包批次合并，data 带 `chunks` 与 `chars`）、`backlog overflow — archived`（积压超限转存，data 带 `count`（逻辑消息数）/ `packets` / `archivePath`）、`seen store error`、`bridge lock acquired`（data 带 `tookOver`）、`bridge lock refused`（data 带 `kind`（`held` / `unverifiable` / `corrupt` / `busy`）与持有者 pid / 启动时间；`corrupt` 表示锁文件内容解析不出来，按「无法证明」保守拒绝）、`dispatch deferred — group batch in flight`（归组批次正在派发，这期间到达的实时消息先暂存、等本批派发完再补发，保证积压不被插队）。
+失败路径也留痕，别让「消息消失」无声发生：`grouped dispatch failed — message lost`（拆包/积压批次里某条派发失败，data 带 `packets`）、`backlog transfer failed`（积压转存整体失败）、`inbound buffer discarded on shutdown`（断连时归组窗口里还压着未派发报文，data 带 `splitChunks / backlog / ready / pendingPackets`）、`backlog archive write failed`（未归档，不结算去重键）、`backlog archive settlement failed`（已归档但暂存记录未结算）、`backlog TUI dispatch rejected`（已归档，但同步提交摘要失败）、`wechat turn start not confirmed`（未观察到 pi 接受该轮）、`inbound buffer dropped — bridge not connected`（归组窗口到期时桥已断，data 带 `reason` 与快照）、`dispatch failed — message lost` / `deferred dispatch failed — message lost`（立即派发 / 暂存补发抛错，已撤销去重键留给平台重投）、`deferred dispatches dropped — bridge not connected`（暂存队列在断连时被丢弃，data 带 `pendingPackets`）、`bridge lock acquire failed`（读锁文件的 IO 异常，状态栏置错并在 TUI 提示）、`bridge lock release failed`（释放单例锁失败，data 带锁路径与持有者 pid）。
+
+重登期间到达的报文会等待 SDK 恢复和旧会话清理都完成，再正常准入；若期间主动断开，记录 `message dropped — bridge not connected` 及原因。pi 未确认启动微信 turn 时，桥会尝试回发一条 `[bridge]` 失败提示，不会把本地回复发到微信。排障时可查 `wechat turn start not confirmed` 的 `reason`（`timeout` / `local-input` / `settled`）；若失败提示也未送达，则查 `wechat failure notice not delivered`。
 
 日志是耐久真源；`/status` 里的桥侧计数行只是当场看一眼的便利（进程内计数，重启归零）：
 
@@ -161,6 +174,41 @@ Bridge: admitted 3 · settled 3 · replayed 1 · stalled 1
 只列非零项，顺序固定（admitted / settled / replayed / dropped / stalled）；全 0 时不显示这一行。
 
 排障：`tail -f ~/.pi/logs/wechat_*.log` 看桥接行为；pi 会话 JSONL 看 agent 处理。
+
+`~/.pi/agent/wechat-seen.jsonl` 是重投去重记录（每行一个 `clientId`，无消息正文），
+**可安全删除**：删掉的最坏后果是平台重投的那条消息被重复回复一次，不会丢消息。
+最近 500 个**已结算**键构成有界窗口；在途键单独预占，不参与淘汰或压缩。超过 2000 行时原子替换文件，坏行和写入错误记 `seen store error`。
+只有 turn 结算、有结果的命令当场处理完成或积压归档成功才写入去重文件。扩展命令只确认提交（日志 `extension command submitted — completion unconfirmed`），仅在当前进程内去重，进程重启后重投可能再次执行。不会把 TUI 的发后不管调用当成送达确认。媒体或 skill/prompt 无法回复时清除内存预占，允许平台重投。
+归组中的文本先写 journal 暂存记录；一条逻辑准入记录原子替换对应暂存记录。归档失败则保留暂存文本供重连回放。SDK 游标更新与桥的写盘之间仍不是同一个事务；未写入 journal 的报文不保证能恢复。
+进程退出前会 `await seen.flush()`，把已结算但还排在写队列里的键落盘。
+journal 的 `admitted` 记录也带 `clientIds`：崩溃回放**在启动轮询之前**就把这些键记进内存，所以首轮 poll 投回的重投报文一定被拦住，同一次重连里被平台重投的同一条报文不会被回答两次。
+
+`~/.pi/agent/wechat-backlog-<时间戳>-<UUID>.json` 是积压超限的文字归档（新文件权限 `0600`），不会自动删除。归档成功后向 TUI 提交摘要，不触发或打断 run；如果未看到摘要，可直接打开归档。
+
+
+`/status` 另有一行 `Origin: channel-input (wechat) | local-input (tui) | unknown`：来源以「谁派发了这次 run」为准，
+**不以 prompt 文本为准**（`[wechat]` 前缀只是给人看的呈现标记，见 `docs/adr/0016`）。
+
+### 消息完整性（真机 UAT，三轮手工验证）
+
+三条判据都落在真机上才可信，单元测试只覆盖纯逻辑与接线：
+
+1. **重投去重** — 让桥处于连接状态，同一条消息反复触发（最省事的办法是崩溃重启：`kill -9` pi 后重新连接，平台会把游标窗口内的消息再投一次）。
+   预期：同一 `client_id` 只处理一次，日志出现 `message dropped — duplicate`，微信侧没有第二条回复。
+2. **拆包合并** — 从微信发一条 **8000 字以上**的纯文本（会被平台切成两条报文）。
+   预期：微信侧只收到 **一条** 回复；日志出现 `inbound message buffered` 与 `split batch merged`（`chunks: 2`），`journal admitted` 只有一条。
+   反向验证：连发两条各 4500 字、间隔几秒的**独立**消息 → 必须得到两条回复（回复数 = 逻辑消息数）。
+3. **离线积压** — 断开桥（pi 里 `/wechat` → Disconnect 或直接退出 pi），在手机微信里连发 21 条以上，等最晚一条也超过 60 秒再重连。
+   预期：微信侧只收到一条 `[bridge] 离线期间收到 N 条消息…超过 20 条上限…`；pi 终端出现一条 `wechat-backlog` 条目（含摘要与归档文件路径），`~/.pi/agent/wechat-backlog-<时间戳>-<UUID>.json` 里有全部**文字**内容（图片 / 语音 / 文件只有占位符，不下载也不入档）；没有任何逐条回复。
+   反向验证：只发 3 条再重连 → 三条各自成一轮、逐条回复。
+
+单例锁的验证成本最低（不需要手机）：开两个 pi 进程，第二个执行 `/wechat`。
+预期：第二个**不创建 bot、不扫码**，状态栏 error，提示里给出持有者 pid / 启动时间 / 锁文件路径
+（`~/.wechatbot/wechat-bridge.lock`，不随 pi 配置目录变化），日志出现 `bridge lock refused`。`kill -9` 掉持有者后重新 `/wechat` 应当能直接接管（`bridge lock acquired` 且 `tookOver: true`），不需要手动删锁文件。
+若锁文件损坏，或进程在更新锁时退出留下 `.gate`，桥保守拒绝连接。先确认没有进程还在使用微信桥或更新锁，再按提示移除对应文件（见 `docs/adr/0017`）。验证时也可给两个 pi 进程设置不同的配置目录，确认第二个仍被拒绝。
+关停期间状态栏显示 `stopping`，日志从 `bridge stopping — waiting for SDK and inbound work` 到 `bridge stopped — SDK and inbound work drained`。后者表示旧 SDK 和桥接在途任务已收尾、已尝试释放锁；释放失败另有 `bridge lock release failed`。
+
+自动化验证：在 `nodejs/` 运行 `npm test`（真实 SDK 生命周期，仅替换外部 HTTP）；按本地开发步骤安装同提交 SDK 后，在 `pi-agent/` 运行 `npm run typecheck && npm test`（桥接事件、归组、归属和锁）。npm 发布时先发布 Node.js SDK 2.3.0，再发布依赖它的扩展。
 
 ### 崩溃回放演练（真机 UAT）
 

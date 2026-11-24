@@ -70,6 +70,8 @@ const bot = new WeChatBot({
 | `bot.stop()` | Stop gracefully |
 | `bot.isRunning` | Whether the poll loop is active |
 
+`bot.stop()` 只发出关停请求。调用方应等待对应的 `bot.start()` Promise；SDK 会取消在途重登，等待批次处理、在途存储写入及 `notifyStop`。在 `onMessage` 内可以调用 `stop()`，但不要在同一个 handler 内等待 `start()` 的 Promise，否则双方会互相等待。独立发起的 `bot.login()` 可传入 `signal`，由调用方取消并等待收尾。
+
 ### Receiving
 
 | Method | Description |
@@ -144,10 +146,14 @@ bot.on('message', (msg) => { })
 bot.on('session:expired', () => { })
 bot.on('session:restored', (creds) => { })
 bot.on('error', (err) => { })
+bot.on('batch:start', () => { })
+bot.on('batch:end', () => { })
 bot.on('poll:start', () => { })
 bot.on('poll:stop', () => { })
 bot.on('close', () => { })
 ```
+
+`batch:start` / `batch:end` 包围一次拉取得到的报文交付（含异步 middleware 和 `onMessage`）。批次串行投递；中止或异常也会发出与开始配对的结束事件。这是传输边界，不代表一条逻辑消息。
 
 ### Message Types
 
@@ -183,7 +189,7 @@ interface Storage {
 ```bash
 npm install
 npm run build    # TypeScript → dist/
-npm test         # 69 unit tests
+npm test         # 单元测试与 SDK 生命周期集成测试（HTTP 替身）
 npm run lint     # Type check
 ```
 

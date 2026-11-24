@@ -3,7 +3,7 @@
 微信端「命令」不把 pi 的 /** 命令原样转发执行，因为内置命令是交互式的（弹 TUI 面板，微信用户无法作答）、扩展命令的 handler 输出走 `ctx.ui` / `pi.sendMessage` 回不到微信。桥改为分两类：
 
 - **原生命令**（stop/esc、compact、new、status、help）：桥逐个重实现其微信行为（调 `ctx.abort` / `ctx.compact` / `ctx.newSession` / 拼状态文本）。
-- **插件命令**（`getCommands()` 结果）：skill / prompt 命令直接穿透（展开成 turn，回复自然回微信）；扩展命令按「读 `sourceInfo.path` 源码无 `ctx.ui.*` 调用」启发式筛选后列出，并在面板 footer 与选项上以告警色提示「可能无回复」。
+- **插件命令**（`getCommands()` 结果）：skill / prompt 命令直接穿透（展开成 turn，回复自然回微信）；扩展命令按「读 `sourceInfo.path` 源码无 `ctx.ui.*` 调用」启发式筛选后列出，并在面板 footer 与选项上以告警色提示「可能无回复」。桥只回执已提交，不承诺执行成功；去重只在进程内有效（ADR-0015）。
 
 默认全关，`stop`/`esc`、`compact`、`new` 三条豁免（始终可用、灰化不可关，作为紧急中止与收尾抓手）。
 

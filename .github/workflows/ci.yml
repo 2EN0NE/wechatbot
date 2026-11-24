@@ -47,7 +47,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install
+      # 批次与关停契约依赖同一提交的 SDK；不让 CI 误测 npm 上的旧版。
+      - run: npm ci && npm run build
+        working-directory: nodejs
+      - run: npm install --no-save ../nodejs
       - run: npm run typecheck
       - run: npm test
         env:

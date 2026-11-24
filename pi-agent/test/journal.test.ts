@@ -24,7 +24,19 @@ const admitted = (turnId: string) =>
     type: "text",
     contextToken: "ct",
     timestamp: "",
+    clientIds: [],
   });
+
+it("暂存报文可回放，提升或转存结算后不再各自回放", () => {
+  const buffered = (id: string) => JSON.stringify({ ...JSON.parse(admitted(id)), buffered: true });
+  const head = buffered("head");
+  const tail = buffered("tail");
+  expect(replayUnsettledFromLines([head, tail]).map((e) => e.turnId)).toEqual(["head", "tail"]);
+  const merged = { ...JSON.parse(admitted("merged")), replaces: ["head", "tail"] };
+  expect(replayUnsettledFromLines([head, tail, JSON.stringify(merged)]).map((e) => e.turnId)).toEqual(["merged"]);
+  const archived = { kind: "settled", turnId: "archive", replaces: ["head", "tail"] };
+  expect(replayUnsettledFromLines([head, tail, JSON.stringify(archived)])).toEqual([]);
+});
 
 describe("parseJournalLine", () => {
   it("解析 admitted", () => {
@@ -36,7 +48,42 @@ describe("parseJournalLine", () => {
       type: "text",
       contextToken: "ct",
       timestamp: "",
+      clientIds: [],
     });
+  });
+
+  it("解析报文身份：回放要靠它还原去重键（adr/0015）", () => {
+    expect(
+      parseJournalLine(
+        JSON.stringify({
+          kind: "admitted",
+          turnId: "t1",
+          userId: "u1",
+          text: "hi",
+          contextToken: "ct",
+          clientIds: ["c1", "c2"],
+        }),
+      ),
+    ).toMatchObject({ clientIds: ["c1", "c2"] });
+  });
+
+  it("报文身份损坏/缺失时退化为空数组，不编造判据", () => {
+    const parseClientIds = (clientIds: unknown): unknown =>
+      (
+        parseJournalLine(
+          JSON.stringify({
+            kind: "admitted",
+            turnId: "t1",
+            userId: "u1",
+            text: "hi",
+            contextToken: "ct",
+            clientIds,
+          }),
+        ) as { clientIds: string[] }
+      ).clientIds;
+    expect(parseClientIds("c1")).toEqual([]);
+    expect(parseClientIds([null, 42, "", "c9"])).toEqual(["c9"]);
+    expect(parseClientIds(undefined)).toEqual([]);
   });
 
   it("解析 settled", () => {

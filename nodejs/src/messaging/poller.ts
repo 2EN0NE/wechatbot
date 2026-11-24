@@ -9,20 +9,19 @@ import { STORAGE_KEYS } from '../storage/interface.js'
 import { isAbortError } from '../transport/http.js'
 
 type PollerEventMap = {
-  messages: [messages: WireMessage[]]
-  'session:expired': []
   error: [error: unknown]
 }
 
 /**
  * Isolated long-poll loop.
- * Emits `messages` events with batches of wire messages.
- * Handles cursor management, exponential backoff, and session expiry detection.
+ * 逐批交付报文，并等待该批收尾后再发起下一次轮询。
+ * 管理游标、指数退避和会话过期后的凭证更新。
  */
 export class MessagePoller extends TypedEmitter<PollerEventMap> {
   private cursor = ''
   private stopped = true
   private pollController: AbortController | null = null
+  private retryController: AbortController | null = null
   private readonly logger: Logger
 
   constructor(
@@ -50,10 +49,15 @@ export class MessagePoller extends TypedEmitter<PollerEventMap> {
   }
 
   /** Start the long-poll loop. */
-  async start(baseUrl: string, token: string): Promise<void> {
+  async start(baseUrl: string, token: string, handlers: {
+    messages: (messages: WireMessage[]) => Promise<void>
+    recover: () => Promise<{ baseUrl: string; token: string } | undefined>
+  }): Promise<void> {
     if (!this.stopped) return
     this.stopped = false
     this.logger.info('Long-poll loop starting')
+    const retryController = new AbortController()
+    this.retryController = retryController
 
     let retryDelayMs = 1_000
 
@@ -71,41 +75,49 @@ export class MessagePoller extends TypedEmitter<PollerEventMap> {
         // Update cursor
         if (updates.get_updates_buf) {
           this.cursor = updates.get_updates_buf
-          // Persist cursor asynchronously — don't block the poll loop
-          this.storage.set(STORAGE_KEYS.CURSOR, this.cursor).catch(() => {})
+          // 写入游标也是本轮工作；关停或重登前不能留下异步写入。
+          try {
+            await this.storage.set(STORAGE_KEYS.CURSOR, this.cursor)
+          } catch (error) {
+            this.logger.warn('Could not persist cursor', { error: String(error) })
+          }
         }
 
         retryDelayMs = 1_000
 
-        // Emit messages if any
-        if (updates.msgs?.length > 0) {
-          this.emit('messages', updates.msgs)
+        if (!this.stopped && updates.msgs?.length > 0) {
+          await handlers.messages(updates.msgs)
         }
       } catch (error) {
         this.pollController = null
 
-        if (this.stopped && isAbortError(error)) {
-          break
-        }
+        if (this.stopped) break
 
         if (error instanceof ApiError && error.isSessionExpired) {
-          this.logger.warn('Session expired — emitting session:expired')
-          this.emit('session:expired')
-          // Pause until the client handles re-login
-          await delay(2_000)
-          continue
-        }
-
-        if (!isAbortError(error)) {
+          const creds = await handlers.recover()
+          if (this.stopped) break
+          if (creds) {
+            baseUrl = creds.baseUrl
+            token = creds.token
+            retryDelayMs = 1_000
+            continue
+          }
+        } else if (!isAbortError(error)) {
           this.logger.error(`Poll error: ${error instanceof Error ? error.message : String(error)}`)
           this.emit('error', error)
         }
 
-        await delay(retryDelayMs)
+        try {
+          await delay(retryDelayMs, undefined, { signal: retryController.signal })
+        } catch (abort) {
+          if (!retryController.signal.aborted) throw abort
+          break
+        }
         retryDelayMs = Math.min(retryDelayMs * 2, 10_000)
       }
     }
 
+    this.retryController = null
     this.logger.info('Long-poll loop stopped')
   }
 
@@ -114,6 +126,7 @@ export class MessagePoller extends TypedEmitter<PollerEventMap> {
     this.stopped = true
     this.pollController?.abort()
     this.pollController = null
+    this.retryController?.abort()
   }
 
   get isRunning(): boolean {

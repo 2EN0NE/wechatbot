@@ -3,6 +3,7 @@
  * No pi / SDK runtime imports — only types — so this is unit-testable in isolation.
  */
 import type { IncomingMessage } from "@wechatbot/wechatbot";
+import { BRIDGE_NOTICE_PREFIX, CHANNEL_INPUT_PREFIX } from "./origin.js";
 
 export type PiContent =
   | string
@@ -23,9 +24,15 @@ export interface WechatTurn {
   expandPromptTemplates?: boolean;
   /** journal 准入的 turnId（仅文本 turn 有，用于崩溃回放结算，adr/0011）。 */
   turnId?: string;
+  /**
+   * 组成这个 turn 的报文的 `client_id`（重投去重键，adr/0015）。
+   * 只在 turn 生命周期终结时落盘，所以崩溃/关闭丢弃的报文重投后仍会被处理一次。
+   */
+  clientIds?: string[];
 }
 
-export const WECHAT_PREFIX = "[wechat]";
+/** 渠道输入的呈现前缀（唯一来源在 origin.ts，这里保留旧名以兼容既有调用点）。 */
+export const WECHAT_PREFIX = CHANNEL_INPUT_PREFIX;
 export const MAX_ATTACHMENTS_PER_TURN = 10;
 
 // ── assistant text / stop reason extraction ────────────────────────────
@@ -115,10 +122,7 @@ export function deriveStatus(input: StatusInput): BridgeStatus {
 
 // ── wechat prompt prefix / detection ───────────────────────────────────
 
-export function isWechatPrompt(prompt: string): boolean {
-  return prompt.trimStart().startsWith(WECHAT_PREFIX);
-}
-
+// 注：来源判定不在这里——见 adr/0016，presentation 前缀永不用于判定。
 export function withWechatPrefix(content: PiContent): PiContent {
   if (typeof content === "string") return `${WECHAT_PREFIX} ${content}`;
   const [first, ...rest] = content;
@@ -126,6 +130,65 @@ export function withWechatPrefix(content: PiContent): PiContent {
     return [{ type: "text", text: `${WECHAT_PREFIX} ${first.text}` }, ...rest];
   }
   return [{ type: "text", text: WECHAT_PREFIX }, ...content];
+}
+
+/**
+ * 在前缀之后插入标记：`[wechat] X` → `[wechat] [标记] X`。
+ * 也兼容只有裸前缀、没有尾空格的情况（withWechatPrefix 的「首块非 text」分支会产出裸前缀）。
+ */
+function insertAfterPrefix(text: string, marker: string): string {
+  const prefixed = `${WECHAT_PREFIX} `;
+  if (text.startsWith(prefixed)) {
+    return `${WECHAT_PREFIX} ${marker} ${text.slice(prefixed.length)}`;
+  }
+  if (text === WECHAT_PREFIX) return `${WECHAT_PREFIX} ${marker}`;
+  return `${marker} ${text}`;
+}
+
+/**
+ * 在渠道前缀之后插入时间行（见 src/time-injection.ts）。
+ * 形如 `[wechat] [2026-08-24 21:10:03 +08:00] 你好`——标记紧随前缀，保持单行。
+ */
+export function withTimeLine(
+  content: PiContent,
+  timeLine: string | null,
+): PiContent {
+  if (!timeLine) return content;
+  const marker = `[${timeLine}]`;
+  if (typeof content === "string") {
+    return insertAfterPrefix(content, marker);
+  }
+  const [first, ...rest] = content;
+  if (first && first.type === "text") {
+    const text = insertAfterPrefix(first.text, marker);
+    return [{ type: "text", text }, ...rest];
+  }
+  return [{ type: "text", text: marker }, ...content];
+}
+
+/**
+ * 合并拆包批次的各段内容为一条逻辑消息（adr/0015 的 Split batch）。
+ * 纯文本段落**无分隔符**拼接：拆包是平台按长度上限把同一条消息连续切开的，
+ * 中途插入换行会在切割点凭空多一个字符（断掉 URL / JSON / 代码块）。含非文本块时展平成块数组。
+ */
+export function mergeSplitContents(contents: PiContent[]): PiContent {
+  if (contents.length === 0) return "";
+  if (contents.length === 1) return contents[0];
+  if (contents.every((c): c is string => typeof c === "string")) {
+    return contents.join("");
+  }
+  const blocks: Array<
+    | { type: "text"; text: string }
+    | { type: "image"; data: string; mimeType: string }
+  > = [];
+  for (const content of contents) {
+    if (typeof content === "string") {
+      blocks.push({ type: "text", text: content });
+    } else {
+      blocks.push(...content);
+    }
+  }
+  return blocks;
 }
 
 /** Extract the plain text of a PiContent, dropping non-text blocks. */
@@ -181,9 +244,11 @@ export function foldQueuedTurns(
 export const SYSTEM_PROMPT_SUFFIX = `
 
 WeChat bridge extension is active.
-- Messages forwarded from WeChat are prefixed with "[wechat]".
+- Messages forwarded from WeChat are prefixed with "${WECHAT_PREFIX}".
+- A bracketed timestamp right after that prefix is when the user sent the message from their phone — not the current time.
+- Text prefixed with "${BRIDGE_NOTICE_PREFIX}" is produced by the bridge extension itself (delivery failures, offline backlog notices), not by the user and not by you.
 - WeChat does not render markdown — write plain text, use line breaks for structure.
-- If a [wechat] user asked for a file or generated artifact, use the wechat_attach tool with the local file path so the extension can send it with your next final reply.
+- If a ${WECHAT_PREFIX} user asked for a file or generated artifact, use the wechat_attach tool with the local file path so the extension can send it with your next final reply.
 - Do not assume mentioning a local file path in plain text will send it to WeChat. Use wechat_attach.`;
 
 export function systemPromptSuffix(fromWechat: boolean): string {
