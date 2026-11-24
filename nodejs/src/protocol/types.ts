@@ -3,26 +3,21 @@
 // These are internal; the public API exposes friendlier abstractions.
 // ═══════════════════════════════════════════════════════════════════════
 
-import { readFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-
 export const DEFAULT_BASE_URL = 'https://ilinkai.weixin.qq.com'
 export const CDN_BASE_URL = 'https://novac2c.cdn.weixin.qq.com/c2c'
 
-/** Read version from package.json for channel_version in base_info. */
-function readVersionFromPackageJson(): string {
-  try {
-    const dir = dirname(fileURLToPath(import.meta.url))
-    const pkgPath = resolve(dir, '..', '..', 'package.json')
-    const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'))
-    return pkg.version ?? '2.0.0'
-  } catch {
-    return '2.0.0'
-  }
-}
+/**
+ * 协议客户端自称（ADR-0001）：**不**从 `package.json` 推导。
+ *
+ * 这个值回答的是「我按哪一版 iLink 客户端行为在说话」，不是「本包是第几个发行」。
+ * 历史上它读包版本，导致四个语言 SDK 对同一个网关自称四个不同版本，且任何包版本变动都会
+ * 悄悄改变 `channel_version` / `iLink-App-ClientVersion` / `bot_agent`。
+ * 要改协议自称就改这一行，并在真机验证后留证。
+ */
+export const ILINK_PROTOCOL_CLIENT_VERSION = '0.1.0'
 
-export const CHANNEL_VERSION = readVersionFromPackageJson()
+/** 发给 iLink 网关的 `channel_version`（与包版本解耦，见 ADR-0001）。 */
+export const CHANNEL_VERSION = ILINK_PROTOCOL_CLIENT_VERSION
 
 // ── Enums ──────────────────────────────────────────────────────────────
 

@@ -1,205 +1,69 @@
 ---
 name: publish
-description: Publish wechatbot packages to npm and PyPI. Use when the user wants to release, publish, or deploy a new version of the Node.js or Python SDK package.
+description: 本仓库的版本与发布规则（纯本地自用，不发布到 npm / PyPI / crates.io）。当用户提到发版、打 tag、改版本号、或问「这些包发到哪里」时使用。
 ---
 
-# Publish Packages
+# 版本与发布（纯本地自用）
 
-This project has two publishable packages with separate GitHub Actions workflows:
+**本仓库不向任何公共 registry 发布。** 包名、scope、module path 都仍属上游
+（`@wechatbot/*` 在 npm 上归 `agmod` / `jiwei-corespeed`；PyPI 已有 `wechatbot-sdk` 的 0.1.0–0.3.0；
+Go module path 指向 `github.com/corespeed-io/wechatbot/golang`；crate `wechatbot` 同理）。
+因此 `0.1.0` 只在本地有意义。决策原文见 [`docs/adr/0001-versioning.md`](../../../docs/adr/0001-versioning.md)。
 
-| Package | Registry | Directory | Workflow | Tag pattern |
-|---------|----------|-----------|----------|-------------|
-| `@wechatbot/wechatbot` | npm | `nodejs/` | `.github/workflows/publish-npm.yml` | `node-v*` |
-| `@wechatbot/pi-agent` | npm | `pi-agent/` | `.github/workflows/publish-pi-agent.yml` | `pi-agent-v*` |
-| `wechatbot-sdk` | PyPI | `python/` | `.github/workflows/publish-pypi.yml` | `py-v*` |
+`.github/workflows/` 里**没有**发布工作流（历史的 `publish-npm.yml` / `publish-pypi.yml` /
+`publish-pi-agent.yml` 均已删除）。只剩：
 
-## Pre-publish Checklist
+| 工作流 | 触发 | 作用 |
+|---|---|---|
+| `ci.yml` | push / PR 到 main | 各语言测试 + 类型检查 |
+| `release.yml` | push `v*` tag | 从 `CHANGELOG.md` 提取同名段，create **或 update** GitHub release |
 
-Before publishing, verify the following:
+## 改版本号（发版清单）
 
-1. **Version is bumped** — ensure the version in the package manifest is updated:
-   - npm: `nodejs/package.json` → `"version"` field
-   - PyPI: `python/pyproject.toml` → `[project] version` field
-2. **Tests pass** — run tests locally before tagging:
-   - npm: `cd nodejs && npm test`
-   - PyPI: `cd python && pytest`
-3. **Build succeeds** — verify the package builds cleanly:
-   - npm: `cd nodejs && npm run build`
-   - PyPI: `cd python && python -m build`
-4. **Changes are committed and pushed** to the main branch
+只有这几处需要手改，改完按下面「验证」跑一遍：
 
-## Publishing via Git Tag
+| 位置 | 字段 |
+|---|---|
+| `nodejs/package.json` | `version` |
+| `nodejs/package-lock.json` | 顶部 `version` + `packages[""].version`（跑 `npm install --package-lock-only` 生成） |
+| `python/pyproject.toml` | `[project] version` |
+| `rust/Cargo.toml` | `[package] version`（`Cargo.lock` 里的同名 entry 随构建更新） |
+| `pi-agent/package.json` | `version` |
+| `pi-agent/package-lock.json` | 同上（`npm install --package-lock-only`） |
+| `golang/` | 无版本文件，靠 tag `golang/vX.Y.Z` |
 
-Create and push a tag to trigger the GitHub Actions workflow:
+**不要动**：`nodejs/src/protocol/types.ts`、`rust/src/protocol.rs`、`python/wechatbot/protocol.py`
+里的 `ILINK_PROTOCOL_CLIENT_VERSION` / `CHANNEL_VERSION`、`golang/internal/protocol/api.go` 的 `ChannelVersion`。
+这些是**发给 iLink 网关的协议自称**，与包版本解耦（ADR-0001）；改它属于协议侧决策，要单独验证。
 
-### Publish Node.js to npm
+## 子包 tag 与仓库级 release
 
-```bash
-# 1. Bump version in nodejs/package.json
-# 2. Commit the change
-git add nodejs/package.json
-git commit -m "chore: bump node package to vX.Y.Z"
-git push
+- 子包 tag 一律带前缀：`node-v*` / `py-v*` / `pi-agent-v*` / `golang/v*`。
+- **禁止打裸 `vX.Y.Z`**：`release.yml` 由 `v*` 触发且是 "create or update"，误打会**改写既有 release notes**。
+- 仓库级 release 只跟 `CHANGELOG.md` 的 `## vX.Y.Z` 段走；历史段只追加不改写。
 
-# 3. Tag and push
-git tag node-vX.Y.Z
-git push origin node-vX.Y.Z
-```
-
-### Publish Python to PyPI
+## 验证
 
 ```bash
-# 1. Bump version in python/pyproject.toml
-# 2. Commit the change
-git add python/pyproject.toml
-git commit -m "chore: bump python package to vX.Y.Z"
-git push
+# SDK（nodejs）
+cd nodejs && npm ci && npm run build && npx vitest run
 
-# 3. Tag and push
-git tag py-vX.Y.Z
-git push origin py-vX.Y.Z
+# 桥（pi-agent）：必须装同仓同提交的 SDK
+cd ../pi-agent && npm install --no-save ../nodejs && npm run typecheck && npm test
+
+# Python
+cd ../python && uv run --with pytest pytest -q
+
+# Rust（需要本地有 crate 缓存；离线环境 `--offline` 可能因缺包失败，属环境限制）
+cd ../rust && cargo test
 ```
 
-## Publishing via Manual Dispatch
+协议自称（wire 值）的断言在 `nodejs/tests/protocol-version.test.ts` 与
+`python/tests/test_protocol_version.py`、`rust/src/protocol.rs` 的 `protocol_version_tests`。
 
-Both workflows support manual triggering from GitHub Actions UI with a **dry run** option:
+## 将来真要发布时（前置条件，不是现在的任务）
 
-1. Go to the repo → **Actions** tab
-2. Select **Publish to npm** or **Publish to PyPI**
-3. Click **Run workflow**
-4. Optionally enable **Dry run** to test without actually publishing
-   - npm dry run: runs `npm publish --dry-run`
-   - PyPI dry run: publishes to **TestPyPI** instead of PyPI
-
-## First-Time Publishing (New Package)
-
-OIDC Trusted Publishing **cannot** be used for the very first publish of a package — the package must already exist on the registry. Follow these steps for initial setup:
-
-### npm — First Publish
-
-1. **Create an npm account** at [npmjs.com](https://www.npmjs.com/) if you don't have one
-2. **Login locally**: `npm login`
-3. **Publish manually** from the package directory:
-   ```bash
-   cd nodejs
-   npm publish --access public
-   ```
-4. After the first version is live, configure Trusted Publishing (see below) for all subsequent releases
-
-### PyPI — First Publish
-
-Option A — **Pending trusted publisher** (recommended, no token needed):
-
-1. Go to [pypi.org](https://pypi.org/) → log in → **Publishing** → **Add a pending publisher**
-2. Fill in: package name (`wechatbot-sdk`), owner (`corespeed-io`), repo (`wechatbot`), workflow (`publish-pypi.yml`), environment (`pypi`)
-3. Trigger the GitHub Actions workflow — PyPI will accept the first publish via OIDC
-
-Option B — Manual publish:
-
-1. Create a PyPI account and generate an API token at [pypi.org](https://pypi.org/) → Account settings → API tokens
-2. Publish locally:
-   ```bash
-   cd python
-   python -m build
-   twine upload dist/*
-   ```
-3. After the first version is live, configure Trusted Publishing (see below)
-
-## Configuring Trusted Publishing (OIDC)
-
-Both npm and PyPI use OIDC Trusted Publishing — GitHub Actions exchanges a short-lived OIDC token with the registry, so **no long-lived secrets are needed**.
-
-### npm — Configure Trusted Publisher
-
-1. Go to [npmjs.com](https://www.npmjs.com/) → log in → click your package (`@wechatbot/wechatbot`)
-2. **Settings** → **Trusted Publishers** → **Add a trusted publisher**
-3. Fill in:
-   - Repository owner: `corespeed-io`
-   - Repository name: `wechatbot`
-   - Workflow filename: `publish-npm.yml`
-4. Click **Add**
-5. Workflow requirements:
-   - `permissions: id-token: write` must be set in the workflow
-   - npm >= 11.5.1 (the workflow upgrades automatically since Node 22 ships with ~10.x)
-   - Do **NOT** set `NODE_AUTH_TOKEN` env var — it overrides OIDC
-   - `package.json` must have a `repository` field matching the GitHub repo
-
-### PyPI — Configure Trusted Publisher
-
-1. Go to [pypi.org](https://pypi.org/) → log in → your project (`wechatbot-sdk`) → **Publishing**
-2. **Add a new publisher**:
-   - Owner: `corespeed-io`
-   - Repository: `wechatbot`
-   - Workflow: `publish-pypi.yml`
-   - Environment: `pypi`
-3. Click **Add**
-4. In GitHub repo → **Settings** → **Environments**, create environments `pypi` (and optionally `testpypi`)
-
-## Publishing Both at Once
-
-To release both packages simultaneously:
-
-```bash
-# Bump both versions, commit, then tag both
-git tag node-vX.Y.Z
-git tag py-vX.Y.Z
-git push origin node-vX.Y.Z py-vX.Y.Z
-```
-
-## Go Module Publishing (Future Reference)
-
-Go modules don't use a central registry with upload — they are published by **pushing a git tag**. The Go module proxy (`proxy.golang.org`) automatically fetches from GitHub.
-
-1. Ensure `go.mod` exists in the module directory with the correct `module` path (e.g. `module github.com/corespeed-io/wechatbot/go`)
-2. Bump version by tagging:
-   ```bash
-   # If the module is in repo root:
-   git tag vX.Y.Z
-
-   # If the module is in a subdirectory (e.g. go/):
-   git tag go/vX.Y.Z
-   ```
-3. Push the tag: `git push origin go/vX.Y.Z`
-4. The Go proxy picks it up automatically — no CI workflow, no tokens, no Trusted Publishing needed
-5. Verify: `go list -m github.com/corespeed-io/wechatbot/go@vX.Y.Z`
-
-> For major versions v2+, the module path must include the major version suffix (e.g. `module github.com/corespeed-io/wechatbot/go/v2`).
-
-## Rust Crate Publishing (Future Reference)
-
-Rust crates are published to [crates.io](https://crates.io/). Unlike npm/PyPI, crates.io does **not** support OIDC Trusted Publishing — a token is required.
-
-### First Publish
-
-1. Create an account at [crates.io](https://crates.io/) (login via GitHub)
-2. Generate an API token: crates.io → Account Settings → API Tokens
-3. Login locally: `cargo login <token>`
-4. Publish:
-   ```bash
-   cd rust
-   cargo publish
-   ```
-
-### CI Publishing
-
-1. Add the crates.io API token as `CARGO_REGISTRY_TOKEN` in GitHub repo → Settings → Secrets
-2. Example workflow step:
-   ```yaml
-   - name: Publish to crates.io
-     run: cargo publish
-     env:
-       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-   ```
-
-> **Note:** `cargo publish` does a full build and runs tests before uploading. Ensure `Cargo.toml` has `version`, `license`, `description`, and `repository` fields — crates.io requires them.
-
-## Troubleshooting
-
-| Issue | Solution |
-|-------|----------|
-| npm 403 Forbidden | Verify trusted publisher is configured on npmjs.com with correct repo/workflow |
-| npm ENEEDAUTH / 404 | Ensure `NODE_AUTH_TOKEN` is NOT set (it overrides OIDC); ensure npm >= 11.5.1 |
-| npm provenance error | Ensure `id-token: write` permission is set and `repository` field exists in `package.json` |
-| PyPI auth failure | Verify trusted publisher is configured with correct workflow name and environment |
-| TestPyPI upload fails | Create `testpypi` environment in GitHub; configure trusted publisher on test.pypi.org |
-| Version conflict | The version already exists on the registry; bump the version number |
+1. 换包名 / npm scope / PyPI 名 / crate 名 / Go module path（一次独立决策）。
+2. 把 `pi-agent` 的 `@wechatbot/wechatbot` 从 `file:../nodejs` 改成 `^0.1.0`（0.x caret 只允许 `0.1.x`）。
+3. 重新引入发布工作流，并按 `node-v*` / `py-v*` / `pi-agent-v*` / `golang/v*` 打 tag。
+4. 真机 smoke test 一次（登录 + 收发），确认网关对 `channel_version: 0.1.0` 无异常。

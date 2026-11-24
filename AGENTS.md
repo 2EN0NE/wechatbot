@@ -24,7 +24,16 @@
 
 - 领域词汇以 `pi-agent/CONTEXT.md` 为准（Turn / Active turn / Queued turn / Busy·Idle / Abort），用词保持一致，不引入同义漂移。
 - 架构决策记入 `pi-agent/docs/adr/`（编号 + 中文）。已定决策默认不重议；确需推翻时显式标注。
+- **仓库级**决策（版本、发布、多语言分层）记入 `docs/adr/`；两套 ADR 各自编号，不交叉借用编号。
 - 深模块优先：纯逻辑抽成独立模块（如 `bridge-state.ts` / `inbound.ts`），接口即测试面；不为了「好测」把编排逻辑抽散——失去 locality 反而把真正的 bug 藏进调用点。
+
+## 版本与发布
+
+- 纯本地自用，**不向 npm / PyPI / crates.io 发布**；包名与 scope 仍属上游。策略见 [`docs/adr/0001-versioning.md`](docs/adr/0001-versioning.md)。
+- 子包版本线已重置为 `0.1.0`；此前的子包版本不构成兼容承诺。发版要改哪几处、怎么验，见 [`.pi/skills/publish/SKILL.md`](.pi/skills/publish/SKILL.md)。
+- **协议自称与包版本解耦**：`ILINK_PROTOCOL_CLIENT_VERSION` / `ChannelVersion` 是发给 iLink 网关的值，不随包版本变；改它属协议侧决策，需真机验证。
+- 子包 tag 必须带前缀（`node-v*` / `py-v*` / `pi-agent-v*` / `golang/v*`）；禁止裸 `v*`（`release.yml` 会改写既有 release notes）。
+- 桥对 SDK 的依赖是 `file:../nodejs`（同仓源码）；本地验证必须先 `cd nodejs && npm run build`，再 `cd pi-agent && npm install --no-save ../nodejs`。
 
 ## pi 扩展开发注意
 

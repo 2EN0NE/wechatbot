@@ -7,7 +7,6 @@ import json
 import os
 import re
 import struct
-from importlib.metadata import version as pkg_version
 from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
@@ -20,11 +19,11 @@ from .types import MediaType, MessageItemType, MessageState, MessageType
 DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com"
 CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
 
-# Read version from package metadata; fall back to pyproject.toml parsing
-try:
-    CHANNEL_VERSION = pkg_version("wechatbot-sdk")
-except Exception:
-    CHANNEL_VERSION = "0.1.0"
+# iLink 协议客户端自称（ADR-0001）：**不**从包元数据推导。
+#
+# 这个值回答的是「我按哪一版 iLink 客户端行为在说话」，不是「本包是第几个发行」。
+# 历史上它读包元数据，导致包版一变就把新的自称发给网关。
+CHANNEL_VERSION = "0.1.0"
 
 # iLink-App-Id header value
 ILINK_APP_ID = "bot"

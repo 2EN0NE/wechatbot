@@ -14,15 +14,24 @@ use crate::types::*;
 
 pub const DEFAULT_BASE_URL: &str = "https://ilinkai.weixin.qq.com";
 pub const CDN_BASE_URL: &str = "https://novac2c.cdn.weixin.qq.com/c2c";
-pub const CHANNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 协议客户端自称（ADR-0001）：**不**从 crate 版本推导。
+///
+/// 这个值回答的是「我按哪一版 iLink 客户端行为在说话」，不是「本 crate 是第几个发行」。
+/// 历史上它读 `CARGO_PKG_VERSION`，导致包版本一变就把新的自称发给网关。
+pub const ILINK_PROTOCOL_CLIENT_VERSION: &str = "0.1.0";
+
+/// 发给 iLink 网关的 `channel_version`（与包版本解耦，见 ADR-0001）。
+pub const CHANNEL_VERSION: &str = ILINK_PROTOCOL_CLIENT_VERSION;
 
 /// iLink-App-Id header value.
 const ILINK_APP_ID: &str = "bot";
 
-/// Build iLink-App-ClientVersion from the crate version (0x00MMNNPP).
+/// Build iLink-App-ClientVersion from the protocol client version (0x00MMNNPP).
 fn build_client_version() -> String {
-    let version = env!("CARGO_PKG_VERSION");
-    let parts: Vec<u32> = version.split('.').filter_map(|p| p.parse().ok()).collect();
+    let parts: Vec<u32> = ILINK_PROTOCOL_CLIENT_VERSION
+        .split('.')
+        .filter_map(|p| p.parse().ok())
+        .collect();
     let major = parts.first().copied().unwrap_or(0) & 0xff;
     let minor = parts.get(1).copied().unwrap_or(0) & 0xff;
     let patch = parts.get(2).copied().unwrap_or(0) & 0xff;
@@ -588,4 +597,23 @@ pub fn build_text_message(user_id: &str, context_token: &str, text: &str) -> Val
         "context_token": context_token,
         "item_list": [{ "type": 1, "text_item": { "text": text } }]
     })
+}
+
+#[cfg(test)]
+mod protocol_version_tests {
+    use super::*;
+
+    // ADR-0001：协议客户端自称与 crate 版本解耦。若有人改回读 CARGO_PKG_VERSION，
+    // 下面两条会在 crate 版本被抬时失去意义（默认版本与自称不再相等）。
+    #[test]
+    fn client_version_is_the_independent_constant() {
+        assert_eq!(CHANNEL_VERSION, ILINK_PROTOCOL_CLIENT_VERSION);
+        assert_eq!(default_bot_agent(), format!("WeChatBot/{ILINK_PROTOCOL_CLIENT_VERSION}"));
+    }
+
+    #[test]
+    fn client_version_header_encodes_the_constant() {
+        // 0.1.0 → 0x00 01 00 = 256
+        assert_eq!(build_client_version(), "256");
+    }
 }

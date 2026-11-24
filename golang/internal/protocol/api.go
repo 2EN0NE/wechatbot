@@ -21,7 +21,7 @@ import (
 const (
 	DefaultBaseURL    = "https://ilinkai.weixin.qq.com"
 	CDNBaseURL        = "https://novac2c.cdn.weixin.qq.com/c2c"
-	ChannelVersion    = "0.1.0"
+	ChannelVersion    = "0.1.0" // 协议客户端自称，与包版本解耦（ADR-0001）
 	// iLink-App-Id header value.
 	iLinkAppID        = "bot"
 	// iLink-App-ClientVersion header value (0x00MMNNPP for 0.1.0 = 256).

@@ -7,6 +7,13 @@ wechatbot 仓库级变更记录（微信 ↔ pi agent 桥接产品线）。
 
 路线图见 `docs/roadmap.md`（五大主题：安全加固、稳定性与可观测性、高可用与云端互备、多进程编排、交易与事务保障）。
 
+### 版本与发布
+
+- **子包版本线重置为 `0.1.0`**（ADR-0001）：nodejs / python / rust / pi-agent 清单统一写 `0.1.0`，golang 用 `golang/v0.1.0` tag。此前的子包版本（nodejs 2.x、python 0.3.0、rust 0.4.0、pi-agent 0.1.3）**不构成兼容承诺**。仓库级 `vX.Y.Z` 版本体系不随之变动。
+- **协议客户端自称与包版本解耦**：`channel_version` / `iLink-App-ClientVersion` / `bot_agent` 改由独立常量提供（本次 `0.1.0`，`iLink-App-ClientVersion` = `256`），不再从 `package.json` / `CARGO_PKG_VERSION` / 包元数据推导；四个 SDK 首次对网关自称同一个版本。
+- **桥改用本地源依赖 SDK**：`pi-agent` 的 `@wechatbot/wechatbot` 由 `^2.2.0` 改为 `file:../nodejs`，本地安装不再可能装到不含 `batch:*` 的旧版 SDK（发布前需换成 `^0.1.0`）。
+- 仓库不向任何公共 registry 发布；包名 / scope / module path 仍属上游，发布前须先改名（ADR-0001）。
+
 主题2 的延伸——消息完整性（pi-agent）。
 
 ### 新增
@@ -34,7 +41,7 @@ wechatbot 仓库级变更记录（微信 ↔ pi agent 桥接产品线）。
 - 归组文本先持久暂存；去重压缩只处理已成功写盘的结算键。短尾片不继续吞入相邻消息，未结束的旧拆包计入同批积压，`/stop` 不等待归组 IO。
 - 积压归档新文件使用 `0600`，不自动删除旧文件；只在归档成功后结算、提交 TUI 摘要并告知微信。
 - `WeChatBot` 构造抛错时释放单例锁，避免未建传输的进程挡住其他实例。
-- Node.js SDK 2.3.0 提供投递批次边界：慢命令不再截断同批拆包或积压；批次结束后才启动空闲窗口。`/stop` 折叠仅限当时已入队的 Turn。
+- Node.js SDK（本版本线 `0.1.0`，即重置前的 2.3.0）提供投递批次边界：慢命令不再截断同批拆包或积压；批次结束后才启动空闲窗口。`/stop` 折叠仅限当时已入队的 Turn。
 - 已匹配的微信输入在 pi 启动前压缩时保留 claim；对无法确认完成的扩展命令只回执提交，重投只在同一进程内去重。
 
 ## v0.2.0
@@ -58,6 +65,8 @@ wechatbot 仓库级变更记录（微信 ↔ pi agent 桥接产品线）。
 - CHANGELOG 中路线图路径由 `.docs/roadmap.md` 更正为 `docs/roadmap.md`。
 
 ## v0.1.0
+
+> 注（[ADR-0001](../adr/0001-versioning.md)）：本段写于子包版本线重置之前，「pi-agent `0.1.3`、nodejs `2.2.0` 等」是当时的事实；重置后各子包统一为 `0.1.0`。历史段保留原样，不改写。
 
 首个仓库级基线版本。
 
