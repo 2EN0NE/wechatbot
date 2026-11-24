@@ -105,4 +105,13 @@ describe("微信可恢复名单（ADR-0018）", () => {
     expect(sanitized.pendingDestination).toBe(true);
     expect(sanitizeRoster(null)).toEqual(emptyRoster());
   });
+
+  it("「已初始化」独立于 enabled：断开后不再靠 enabled 推导（ADR-0018）", () => {
+    // 旧文件没有 initialized：enabled 只可能在一次成功连接后置真，那时首次纳入必然已发生。
+    expect(sanitizeRoster({ enabled: true, sessions: [] }).initialized).toBe(true);
+    expect(sanitizeRoster({ enabled: false, sessions: [] }).initialized).toBe(false);
+    // 新文件以显式字段为准：Disconnect 撤销 enabled 不得抹掉已初始化。
+    expect(sanitizeRoster({ enabled: false, initialized: true, sessions: [] }).initialized).toBe(true);
+    expect(admitCurrent(emptyRoster(), session("/s/a")).initialized).toBe(true);
+  });
 });

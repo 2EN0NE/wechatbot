@@ -26,14 +26,15 @@ export function formatVisitedAt(at: number): string {
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+/** 菜单条目行：「编号. 名称（当前）· 最近访问 · N 条记录」。列表与归档后去向共用。 */
+function entryLine(entry: SessionMenuEntry): string {
+  const current = entry.current ? "（当前）" : "";
+  return `${entry.number}. ${entry.label}${current} · ${formatVisitedAt(entry.lastVisitedAt)} · ${entry.messageCount} 条记录`;
+}
+
 export function buildResumeMenu(entries: ReadonlyArray<SessionMenuEntry>): string {
   const lines = ["可恢复的会话（回复数字选择，其它回复按普通对话处理）："];
-  for (const entry of entries) {
-    const current = entry.current ? "（当前）" : "";
-    lines.push(
-      `${entry.number}. ${entry.label}${current} · ${formatVisitedAt(entry.lastVisitedAt)} · ${entry.messageCount} 条记录`,
-    );
-  }
+  for (const entry of entries) lines.push(entryLine(entry));
   if (entries.length === 0) lines.push("（名单为空）");
   return lines.join("\n");
 }
@@ -49,11 +50,7 @@ export function buildArchiveConfirm(label: string): string {
 
 export function buildDestinationMenu(entries: ReadonlyArray<SessionMenuEntry>): string {
   const lines = ["已归档。接下来去哪？（这一步必须选，回复数字）"];
-  for (const entry of entries) {
-    lines.push(
-      `${entry.number}. ${entry.label} · ${formatVisitedAt(entry.lastVisitedAt)} · ${entry.messageCount} 条记录`,
-    );
-  }
+  for (const entry of entries) lines.push(entryLine(entry));
   lines.push("5. 新建会话");
   return lines.join("\n");
 }
@@ -126,4 +123,21 @@ export function buildRosterFull(currentListed: boolean): string {
 
 export function buildOutsideRoster(): string {
   return "当前 pi 会话不在微信可恢复名单里，微信消息不会写进它。发送 /resume 选择要切换的会话，或 /new 新建。";
+}
+
+/** 已展示的编号在执行时目标已不算在名单里（ADR-0020）：提示后重发最新列表。 */
+export function buildTargetExpired(): string {
+  return "那个会话已不在可恢复名单里（可能刚被归档）。已为你刷新列表。";
+}
+
+/** 名单写盘失败时的回执：不谎报「已归档」（ADR-0018 要求写入成功后才回执）。 */
+export function buildArchiveNotPersisted(): string {
+  return "归档没能写入磁盘，名单保持原样，请稍后重试。";
+}
+
+/**
+ * 会话替换已在 pi 侧完成，但名单记账没写成功：不宣告交接完成、不放行等待正文（ADR-0018）。
+ */
+export function buildHandoffNotCredited(): string {
+  return "会话已在 pi 里切换，但微信可恢复名单没能写入磁盘，交接未完成记账。等待期间收到的消息没有发送，请重发（可能需要先 /resume 重新选定会话）。";
 }

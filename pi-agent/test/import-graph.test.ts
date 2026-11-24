@@ -111,6 +111,10 @@ describe("架构不变量：src 内相对 import 无环", () => {
       "src/process-identity.ts",
       "src/seen-store.ts",
       "src/time-injection.ts",
+      "src/roster.ts",
+      "src/roster-store.ts",
+      "src/session-menu.ts",
+      "src/wechat-options.ts",
     ]) {
       expect(files).toContain(normalize(expected));
     }
@@ -134,6 +138,9 @@ describe("架构不变量：src 内相对 import 无环", () => {
       "src/time-injection.ts",
       "src/message-groups.ts",
       "src/bridge-state.ts",
+      "src/roster.ts",
+      "src/session-menu.ts",
+      "src/wechat-options.ts",
     ];
     const io = [
       "src/journal.ts",
@@ -141,6 +148,7 @@ describe("架构不变量：src 内相对 import 无环", () => {
       "src/bridge-lock.ts",
       "src/process-identity.ts",
       "src/config-store.ts",
+      "src/roster-store.ts",
     ];
     for (const file of pure) {
       const source = readFileSync(join(PKG_ROOT, file), "utf-8");

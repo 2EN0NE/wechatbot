@@ -7,7 +7,7 @@
 **Origin（来源）五值**：本地输入 / 渠道输入 / 模型回复 / 桥通知 / 未知。「谁作者」是唯一问题，与文本内容无关。
 （`unknown` 不是第五种作者，而是「判定不出来」的第一类值——拿不到 claim 的 run 归它，绝不退回去猜文本。）
 
-**判定只能靠 claim，不能靠事件字段。** pi 1.4 的 `before_agent_start` 事件没有来源字段，只有 `messageType: "user" | "custom"` 与 `prompt`；`input` 事件的 `source` 也救不了——`AgentSession.sendUserMessage` 硬编码 `source: "extension"`（`dist/core/agent-session.js:1910-1935`），而「extension」同时涵盖本桥和任何别的扩展的派发，无法区分「是我们派发的」。所以桥在 `sendUserMessage` 前预占 claim，只接受来源为 `extension` 且匹配在途输入的事件，再由 `before_agent_start` 确认 run。正文比较只用于关联这次在途派发，不识别任何文本前缀。本地输入不消费渠道 claim；未确认、超时的派发不能接收本地回复。匹配到对应 `input` 不等于轮次开始；若 pi 正忙于启动（如启动前压缩），桥继续等待 `before_agent_start`，不因 5 秒检查点撤销该 claim。若 pi 仍空闲且没有开始，才按未确认处理。compaction 续跑与自动重试沿用已确认的 turn 归属，不用 `activeTurn` 预占来猜测。
+**判定只能靠 claim，不能靠事件字段。** pi 1.4 的 `before_agent_start` 事件没有来源字段，只有 `messageType: "user" | "custom"` 与 `prompt`；`input` 事件的 `source` 也救不了——`AgentSession.sendUserMessage` 硬编码 `source: "extension"`（`dist/core/agent-session.js:2047/2853`，1.6.0），而「extension」同时涵盖本桥和任何别的扩展的派发，无法区分「是我们派发的」。所以桥在 `sendUserMessage` 前预占 claim，只接受来源为 `extension` 且匹配在途输入的事件，再由 `before_agent_start` 确认 run。正文比较只用于关联这次在途派发，不识别任何文本前缀。本地输入不消费渠道 claim；未确认、超时的派发不能接收本地回复。匹配到对应 `input` 不等于轮次开始；若 pi 正忙于启动（如启动前压缩），桥继续等待 `before_agent_start`，不因 5 秒检查点撤销该 claim。若 pi 仍空闲且没有开始，才按未确认处理。compaction 续跑与自动重试沿用已确认的 turn 归属，不用 `activeTurn` 预占来猜测。
 
 **Presentation（呈现）= `[tag] ` 纯文本前缀，两侧同一套语法**：TUI 里渠道输入沿用 `[wechat] `；桥通知两侧统一用 `[bridge] `；模型回复与本地输入无前缀。刻意**不引入** `pi.registerMessageRenderer`：pi 确实支持按 `customType` 定制 TUI 渲染，但需求的「样式」就是 `[wechat]` 这种纯文本标记，两侧一致的语法优先于 TUI 专用的美化，也少一层 theme 依赖。
 

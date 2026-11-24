@@ -9,6 +9,8 @@ const h = vi.hoisted(() => ({
   onStart: null as null | (() => Promise<void> | void),
   /** 用例挂钩：让切换分隔提示发送失败（ADR-0021 的未送达分支）。 */
   failSeparator: false,
+  /** 用例挂钩：登录不能复用凭证，必须扫码（ADR-0019 的自动连接停止点）。 */
+  loginNeedsQr: false,
 }));
 
 vi.mock("qrcode-terminal", () => ({ default: { generate: vi.fn() } }));
@@ -42,7 +44,25 @@ vi.mock("@wechatbot/wechatbot", () => {
     });
     sendTyping = vi.fn(async () => {});
     stopTyping = vi.fn(async () => {});
-    login = vi.fn(async () => ({ accountId: "acct1", userId: "user1" }));
+    login = vi.fn(async (options: any = {}) => {
+      if (h.loginNeedsQr) {
+        // 与 SDK 一致：凭证不能复用时只能等扫码；signal 中止后 login 拒绝。
+        options.callbacks?.onQrUrl?.("https://qr.example/x");
+        await new Promise((_resolve, reject) => {
+          const abort = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          if (options.signal?.aborted) return abort();
+          const timer = setTimeout(
+            () => reject(new Error("login was not stopped before showing a QR code")),
+            500,
+          );
+          options.signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            abort();
+          });
+        });
+      }
+      return { accountId: "acct1", userId: "user1" };
+    });
     // 用例钩子：进入轮询的那一刻投一条报文（模拟平台首轮 poll 快于回放）。
     start = vi.fn(async () => {
       await h.onStart?.();
@@ -78,6 +98,7 @@ vi.mock("@wechatbot/wechatbot", () => {
 });
 
 import wechatBridge, { __resetSessionNavigationStateForTests } from "../src/index.js";
+import qrTerminal from "qrcode-terminal";
 
 // ── 假 pi / ctx ────────────────────────────────────────────────────────
 
@@ -236,6 +257,10 @@ beforeEach(() => {
   h.logCalls.length = 0;
   h.onStart = null;
   h.failSeparator = false;
+  h.loginNeedsQr = false;
+  vi.mocked(qrTerminal.generate).mockClear();
+  vi.mocked(writeFile).mockReset();
+  vi.mocked(writeFile).mockImplementation(async () => {});
   vi.mocked(readFile).mockImplementation(async () => ENOENT());
 });
 
@@ -2701,6 +2726,18 @@ function mockFiles(files: Record<string, string>): void {
   });
 }
 
+/**
+ * 只让名单文件的写盘失败（其它落盘照常）。
+ * 不用 `mockRejectedValueOnce`：配对写配置、去重落盘都会先消耗掉那一次注入。
+ */
+function failRosterWrites(): void {
+  vi.mocked(writeFile).mockImplementation(async (path: any) => {
+    if (String(path).includes("wechat-roster.json.")) {
+      throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    }
+  });
+}
+
 /** 当前会话路径可变的 ctx：模拟 /new 或切换后 pi 换了会话文件。 */
 function navigableCtx(initial = CURRENT): { ctx: any; setPath: (p: string) => void } {
   let path = initial;
@@ -3138,7 +3175,26 @@ describe("按工作目录自动连接（ADR-0019）", () => {
 
     await fire(handlers, "session_start", {}, ctx);
     expect(h.bots.length).toBe(0);
-    expect(h.logCalls.some((c) => c.event === "auto-connect skipped — no stored credentials")).toBe(true);
+    expect(h.logCalls.some((c) => c.event === "auto-connect skipped — no usable stored credentials")).toBe(true);
+  });
+
+  it("凭证文件读不动（非 ENOENT）：同样不自动连接，但留下真实原因而不是「没凭证」", async () => {
+    mockFiles({ "wechat-roster.json": rosterFile([{ path: CURRENT }]) });
+    const base = vi.mocked(readFile).getMockImplementation()!;
+    vi.mocked(readFile).mockImplementation(async (path: any) => {
+      if (String(path).endsWith("credentials.json")) {
+        throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+      }
+      return base(path);
+    });
+    const { pi, handlers } = makeFakePi();
+    const ctx = makeFakeCtx();
+    wechatBridge(pi);
+
+    await fire(handlers, "session_start", {}, ctx);
+
+    expect(h.bots.length).toBe(0);
+    expect(h.logCalls.some((c) => c.event === "auto-connect credentials probe failed")).toBe(true);
   });
 });
 
@@ -3246,5 +3302,284 @@ describe("拿不到当前会话路径时不留空身份（ADR-0018 回归）", (
     expect(
       vi.mocked(pi.sendUserMessage).mock.calls.filter((c: any[]) => c[1]?.deliverAs === "followUp"),
     ).toHaveLength(1);
+  });
+});
+
+// ── 审查修复回归（ADR-0018 / 0019 / 0020 / 0021）──────────────────────
+
+describe("名单写盘失败时不谎报成功（ADR-0018）", () => {
+  beforeEach(() => installFakeConfirmGate());
+
+  it("归档写盘失败：回执说明未写入，不发去向菜单", async () => {
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: 200 },
+        { path: OTHER, at: 300 },
+      ]),
+    });
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    failRosterWrites();
+    await bot().onMessageCb(makeMsg("/archive"));
+    await bot().onMessageCb(makeMsg("1"));
+
+    expect(replyTexts().some((t) => t.includes("归档没能写入磁盘"))).toBe(true);
+    expect(replyTexts().some((t) => t.includes("接下来去哪"))).toBe(false);
+    expect(h.logCalls.some((c) => c.event === "session archive not persisted")).toBe(true);
+  });
+
+  it("切换后记账写盘失败：不发分隔提示、不放行等待正文", async () => {
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: 200 },
+        { path: OTHER, at: 300 },
+      ]),
+      "credentials.json": JSON.stringify({ userId: "user1", token: "t" }),
+    });
+    const { pi, handlers, commands, flushCommands } = makeFakePi();
+    const { ctx, setPath } = navigableCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/resume"));
+    await bot().onMessageCb(makeMsg("1"));
+    await bot().onMessageCb(makeMsg("等待中的话"));
+    await flushCommands();
+
+    setPath(OTHER);
+    await fire(handlers, "session_shutdown", {}, ctx);
+    failRosterWrites();
+    await fire(handlers, "session_start", {}, ctx);
+
+    expect(replyTexts().some((t) => t.includes("=== 会话已切换 ==="))).toBe(false);
+    expect(replyTexts().some((t) => t.includes("交接未完成记账"))).toBe(true);
+    expect(
+      vi.mocked(pi.sendUserMessage).mock.calls.some((c: any[]) => String(c[0]).includes("等待中的话")),
+    ).toBe(false);
+    expect(h.logCalls.some((c) => c.event === "session replace credit not persisted")).toBe(true);
+    expect(
+      h.logCalls.some(
+        (c) => c.event === "held messages dropped" && c.data?.reason === "roster-credit-failed",
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("停止条件与重连边界（ADR-0019 / 0020 / 0021）", () => {
+  beforeEach(() => installFakeConfirmGate());
+
+  it("主动 Disconnect 撤销本目录启用状态（重启后不再自动连接）", async () => {
+    mockFiles({
+      "wechat-roster.json": rosterFile([{ path: CURRENT }]),
+      "credentials.json": JSON.stringify({ userId: "user1", token: "t" }),
+    });
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    expect(h.bots.length).toBe(1);
+
+    ctx.ui.select = vi.fn(async () => "Disconnect");
+    vi.mocked(writeFile).mockClear();
+    await commands.get("wechat")!.handler(undefined, ctx);
+
+    const rosterWrites = vi
+      .mocked(writeFile)
+      .mock.calls.map((c: any[]) => String(c[1] ?? ""))
+      .filter((t: string) => t.includes("workspaces"));
+    expect(rosterWrites).toHaveLength(1);
+    expect(rosterWrites[0]).toContain('"enabled": false');
+    expect(h.logCalls.some((c) => c.event === "workspace disabled for WeChat")).toBe(true);
+  });
+
+  it("自动连接需要重新扫码：停在扫码前，不打印二维码、不误报登录失败", async () => {
+    mockFiles({
+      "wechat-roster.json": rosterFile([{ path: CURRENT }]),
+      "credentials.json": JSON.stringify({ userId: "user1", token: "expired" }),
+    });
+    h.loginNeedsQr = true;
+    const { pi, handlers } = makeFakePi();
+    const ctx = makeFakeCtx();
+    wechatBridge(pi);
+
+    await fire(handlers, "session_start", {}, ctx);
+
+    expect(
+      h.logCalls.some((c) => c.event === "auto-connect stopped before QR — re-authentication required"),
+    ).toBe(true);
+    expect(vi.mocked(qrTerminal.generate)).not.toHaveBeenCalled();
+    expect(
+      (ctx.ui.notify as any).mock.calls.some((c: any[]) => String(c[0]).includes("Login failed")),
+    ).toBe(false);
+  });
+
+  it("重连后旧选项失效：数字不再按断线前的映射执行", async () => {
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: 200 },
+        { path: OTHER, at: 300 },
+      ]),
+      "credentials.json": JSON.stringify({ userId: "user1", token: "t" }),
+    });
+    const { pi, handlers, commands, commandCtx } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/resume"));
+    await fire(handlers, "session_shutdown", {}, ctx);
+    expect(h.logCalls.some((c) => c.event === "session options cleared on disconnect")).toBe(true);
+
+    await fire(handlers, "session_start", {}, ctx);
+    await bot().onMessageCb(makeMsg("1"));
+
+    expect(commandCtx.switchSession).not.toHaveBeenCalled();
+  });
+
+  it("切换放弃（pi 一直忙）：暂存正文被丢弃，不改投后续会话", async () => {
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: 200 },
+        { path: OTHER, at: 300 },
+      ]),
+      "credentials.json": JSON.stringify({ userId: "user1", token: "t" }),
+    });
+    const { pi, handlers, commands, commandCtx } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    vi.useFakeTimers();
+
+    const menu = bot().onMessageCb(makeMsg("/resume"));
+    await vi.advanceTimersByTimeAsync(0);
+    await menu;
+    ctx.isIdle = vi.fn(() => false);
+    await bot().onMessageCb(makeMsg("1"));
+    await bot().onMessageCb(makeMsg("等待中的话"));
+    // 等空闲上限 120 × 250ms
+    await vi.advanceTimersByTimeAsync(31_000);
+
+    expect(h.logCalls.some((c) => c.event === "session replace abandoned — pi stayed busy")).toBe(true);
+    expect(
+      h.logCalls.some(
+        (c) => c.event === "held messages dropped" && c.data?.reason === "replace-abandoned-busy",
+      ),
+    ).toBe(true);
+    expect(commandCtx.switchSession).not.toHaveBeenCalled();
+
+    ctx.isIdle = vi.fn(() => true);
+    await fire(handlers, "session_start", {}, ctx);
+    expect(
+      vi.mocked(pi.sendUserMessage).mock.calls.some((c: any[]) => String(c[0]).includes("等待中的话")),
+    ).toBe(false);
+    vi.useRealTimers();
+  });
+
+  it("已启用且名单为空的目录：重连不重新初始化名单（ADR-0018）", async () => {
+    mockFiles({
+      "wechat-roster.json": rosterFile([], {
+        enabled: true,
+        archived: ["/sessions/archived.jsonl"],
+        pendingDestination: true,
+      }),
+      "credentials.json": JSON.stringify({ userId: "user1", token: "t" }),
+    });
+    const { pi, handlers } = makeFakePi();
+    const ctx = makeFakeCtx();
+    wechatBridge(pi);
+    vi.mocked(writeFile).mockClear();
+
+    await fire(handlers, "session_start", {}, ctx);
+
+    // 名单不该被改写：没有任何名单写盘（enabled 已是 true ⇒ 不再纳入当前会话）。
+    expect(
+      vi.mocked(writeFile).mock.calls.filter((c: any[]) => String(c[1] ?? "").includes("workspaces")),
+    ).toHaveLength(0);
+    expect(
+      h.logCalls.some((c) => c.event === "workspace enabled for WeChat" && c.data?.listed === 0),
+    ).toBe(true);
+  });
+
+  it("主动 Disconnect 后手动重连：已初始化的空名单不再纳入当前会话（ADR-0018）", async () => {
+    // enabled 被 Disconnect 撤销，但名单早已初始化（旧文件没有 initialized 字段时
+    // 由 enabled 迁移推出，这里直接写新格式）。
+    mockFiles({
+      "wechat-roster.json": JSON.stringify({
+        version: 1,
+        workspaces: {
+          "/proj": {
+            enabled: false,
+            initialized: true,
+            sessions: [],
+            archived: ["/sessions/archived.jsonl"],
+            pendingDestination: true,
+          },
+        },
+      }),
+    });
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+
+    await connect(pi, commands, ctx); // 手动 /wechat 重连
+
+    // 名单里不该被重新纳入当前会话（否则会出现一个用户没选过的恢复入口）。
+    expect(
+      h.logCalls.some((c) => c.event === "workspace enabled for WeChat" && c.data?.listed === 0),
+    ).toBe(true);
+  });
+
+  it("归档确认时当前会话已不在名单：不谎报已归档、不进入去向选择（ADR-0018）", async () => {
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: 200 },
+        { path: OTHER, at: 300 },
+      ]),
+    });
+    const { pi, commands } = makeFakePi();
+    // 确认提示展示的还是 CURRENT；回 `1` 前 TUI 已切到名单外的会话。
+    const { ctx, setPath } = navigableCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/archive"));
+    setPath("/sessions/outside.jsonl");
+    await bot().onMessageCb(makeMsg("1"));
+
+    expect(replyTexts().some((t) => t.includes("没有名额可释放"))).toBe(true);
+    expect(replyTexts().some((t) => t.startsWith("已归档"))).toBe(false);
+    expect(h.logCalls.some((c) => c.event === "session archived")).toBe(false);
+  });
+
+  it("派发后未被执行的切换请求不跨实例残留：重连后正文照常派发（ADR-0021）", async () => {
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: 200 },
+        { path: OTHER, at: 300 },
+      ]),
+      "credentials.json": JSON.stringify({ userId: "user1", token: "t" }),
+    });
+    const { pi, handlers, commands, commandCtx } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    // 模拟「sendUserMessage 吐掉了派发」：内部命令 handler 永不执行，
+    // 此时发生了 /reload 或 TUI 切会话（实例重建），请求不能跟着活到新实例。
+    const realSend = vi.mocked(pi.sendUserMessage).getMockImplementation()!;
+    vi.mocked(pi.sendUserMessage).mockImplementation(() => {});
+    await bot().onMessageCb(makeMsg("/resume"));
+    await bot().onMessageCb(makeMsg("1"));
+    expect(
+      h.logCalls.some((c) => c.event === "message held until session switch completes"),
+    ).toBe(false);
+
+    await fire(handlers, "session_shutdown", {}, ctx);
+    expect(h.logCalls.some((c) => c.event === "session replace request dropped on shutdown")).toBe(true);
+
+    vi.mocked(pi.sendUserMessage).mockImplementation(realSend);
+    await fire(handlers, "session_start", {}, ctx);
+    await bot().onMessageCb(makeMsg("重连之后说的话"));
+
+    const turns = vi
+      .mocked(pi.sendUserMessage)
+      .mock.calls.filter((c: any[]) => c[1]?.deliverAs === "followUp");
+    expect(turns).toHaveLength(1); // 不再被残留请求无限期暂存
+    expect(commandCtx.switchSession).not.toHaveBeenCalled();
   });
 });

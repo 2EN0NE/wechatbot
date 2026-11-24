@@ -106,14 +106,30 @@ pi 处理一个轮次时若超过阈值（默认 180 秒，可在 `/wechat-setti
 - 切入成功后微信先收到 `=== 会话已切换 ===`，正文从它下面开始；切换期间（含 pi 忙时等待）发来的消息
   会暂存到切换完成后再派发，超过 2 秒只提示一次「正在处理，空闲后自动切换」。
 - 微信里的命令、数字选项、选项提示与分隔提示都**不进 pi 对话历史**；选中当前会话只回执，不切换。
+- 名单是否「已初始化」是独立持久事实，不等于「自动连接已启用」：主动 `Disconnect` 撤销自动连接，
+  但已初始化的名单（包括空名单）在重连时**不会**重新把当前会话塞回去。
+- 已展示的编号在执行前会再校验一次目标：归档确认时若当前会话已不在名单（例如这期间在 TUI 切走了），
+  只回「没有名额可释放」、不进入去向选择；`/resume` 命中的会话已不在名单时，提示并重发最新列表。
+- **已知限制**：从受理切换到 `=== 会话已切换 ===` 送达之间进程退出时，微信收不到切换提示，
+  等待期间发的消息也不会补发——重启后用 `/resume` 确认当前会话，再重发那条消息。
 
 以下目录会在 `/reload` 或重启后**自动连接**（无需再输 `/wechat`）：曾经成功连接过、且本地还有可用凭证。
-没有凭证时不自动弹扫码，仍由你手动 `/wechat`；自动连接同样先过单例锁，抢不到锁不会抢占。
+没有凭证或凭证需要重新扫码时**不自动弹码**（停在扫码前，日志留痕），仍由你手动 `/wechat`；
+在 `/wechat` 菜单里选 `Disconnect` 会撤销该目录的自动连接（不动凭证与名单）；自动连接同样先过单例锁，抢不到锁不会抢占。
 
-日志关键行：`workspace enabled for WeChat` / `resume menu sent` / `session archived` /
-`session replace dispatched` / `session replace credited` / `session replace cancelled by extension` /
-`switch separator not delivered` / `held messages dropped` / `journal entry skipped — session ownership not proven` /
-`auto-connect enabled workspace` / `auto-connect skipped — no stored credentials`。
+名单与自动连接状态写在 `~/.pi/agent/wechat-roster.json`（按工作目录分区，原子替换）。
+归档确认、切换后入列这类**回执类写入**必须写盘成功才回执：写失败时微信会收到「没能写入磁盘」
+（不谎报已归档/已切换），名单保持原样；读不动的名单文件会被改名为 `wechat-roster.json.corrupt-<时间戳>` 留档，
+不会静默覆盖掉其它工作目录的记录。
+
+日志关键行：`workspace enabled for WeChat` / `workspace disabled for WeChat` / `resume menu sent` / `session archived` /
+`session archive not persisted` / `session archive had nothing to release` / `session option target no longer listed` /
+`session replace dispatched` / `session replace credited` /
+`session replace credit not persisted` / `session replace cancelled by extension` / `session replace abandoned — …` /
+`session replace request dropped on shutdown` / `session options cleared on disconnect` / `switch separator not delivered` /
+`held messages dropped` / `journal entry skipped — session ownership not proven` /
+`auto-connect enabled workspace` / `auto-connect skipped — no usable stored credentials` /
+`auto-connect credentials probe failed` / `auto-connect stopped before QR — re-authentication required`。
 
 ### 远端豁免（`/new` 不被 TUI 确认框拦住）
 
@@ -142,7 +158,7 @@ pi 处理一个轮次时若超过阈值（默认 180 秒，可在 `/wechat-setti
 注意：`/unattended` 是 **pi 终端的扩展命令**，微信端发它不会执行（会被当作普通消息），
 微信侧请用 `/status`（需先在 `/wechat-setting` 开启）或看拒绝回执/日志。
 
-`/new`、`/resume` 的执行入口是内部命令 `wechat-internal-session`：pi 1.4 的 `newSession` / `switchSession` 只存在于命令 ctx，
+`/new`、`/resume` 的执行入口是内部命令 `wechat-internal-session`：`newSession` / `switchSession` 只存在于命令 ctx，
 桥通过 `sendUserMessage(..., { expandPromptTemplates: true })` 派发它来拿到新鲜命令 ctx。
 该 API **返回 void（发后不管）**，派发完成时机不可知，因此派发后桥不再访问 ctx；
 TUI 自动补全里能看到这个名字，**勿手敲**（无待处理微信请求时它只提示并返回，超过 30s 的
@@ -153,7 +169,7 @@ TUI 自动补全里能看到这个名字，**勿手敲**（无待处理微信请
 （第二条直接回执 `already in progress`）。`正在开启新会话…` 回执在**派发点**发出，
 不依赖 handler 是否真的执行（见 `docs/adr/0014` 补充 4）。
 
-pi 1.4 起会话替换后**旧 ctx 立即失效**：若在日志里看到
+会话替换后**旧 ctx 立即失效**：若在日志里看到
 `Login failed: This extension ctx is stale …` 或 `Handler error: … stale …`，说明有代码在
 `ctx.newSession()` 返回后继续使用旧 ctx（已在本版本修复，见 `docs/adr/0014` 补充 3）。
 

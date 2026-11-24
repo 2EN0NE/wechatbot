@@ -21,6 +21,11 @@ export interface RosterSession {
 export interface WorkspaceRoster {
   /** 该工作目录是否已在微信成功连接过（ADR-0019 的自动连接依据）。 */
   enabled: boolean;
+  /**
+   * 名单是否已初始化（ADR-0018）：首次启用纳入当前会话后置真。
+   * 不能拿 `enabled` 兼任：主动 Disconnect 会撤销授权，但已初始化的空名单仍是有效状态。
+   */
+  initialized: boolean;
   sessions: RosterSession[];
   /** 已归档的会话路径：不再自动出现在名单里（ADR-0018）。 */
   archived: string[];
@@ -36,7 +41,7 @@ export type NewSessionBlocker =
   | "full-current-unlisted";
 
 export function emptyRoster(): WorkspaceRoster {
-  return { enabled: false, sessions: [], archived: [], pendingDestination: false };
+  return { enabled: false, initialized: false, sessions: [], archived: [], pendingDestination: false };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -72,6 +77,9 @@ export function sanitizeRoster(raw: unknown): WorkspaceRoster {
     : [];
   return {
     enabled: raw.enabled === true,
+    // 旧文件没有这个字段：`enabled` 只可能在一次成功连接后置真，那时首次纳入必然已发生，
+    // 所以拿它做一次性迁移是安全的（否则升级后已归档的空名单会被重新初始化）。
+    initialized: raw.initialized === true || raw.enabled === true,
     sessions,
     archived,
     pendingDestination: raw.pendingDestination === true,
@@ -100,12 +108,13 @@ export function newSessionBlocker(
 
 /**
  * 首次启用时纳入当前会话（ADR-0018）：只做这一次，之后不自动导入 pi 全局历史，
- * 也不把已归档的会话加回来。
+ * 也不把已归档的会话加回来。无论是否真的纳入，都会把「已初始化」置真——
+ * 名单为空也是有效状态，不能被下一次连接当成首次启用。
  */
 export function admitCurrent(roster: WorkspaceRoster, session: RosterSession): WorkspaceRoster {
-  if (roster.sessions.length > 0) return roster;
-  if (roster.archived.includes(session.path)) return roster;
-  return { ...roster, sessions: [session] };
+  const initialized = roster.initialized ? roster : { ...roster, initialized: true };
+  if (roster.sessions.length > 0 || roster.archived.includes(session.path)) return initialized;
+  return { ...initialized, sessions: [session] };
 }
 
 export interface AddSessionResult {

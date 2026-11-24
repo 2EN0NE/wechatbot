@@ -132,8 +132,10 @@ import { createRosterStore } from "./roster-store.js";
 import {
   buildAlreadyHere,
   buildArchiveConfirm,
+  buildArchiveNotPersisted,
   buildArchiveNothingToRelease,
   buildDestinationMenu,
+  buildHandoffNotCredited,
   buildInternalCommandMissing,
   buildNewSessionAck,
   buildNewSessionCancelled,
@@ -150,6 +152,7 @@ import {
   buildSwitchFailed,
   buildSwitchSeparator,
   buildSwitchWaiting,
+  buildTargetExpired,
   type SessionMenuEntry,
 } from "./session-menu.js";
 import { createWechatOptionSet, type WechatOptionSet } from "./wechat-options.js";
@@ -216,8 +219,6 @@ type ReplaceAction =
 interface ReplaceRequest {
   action: ReplaceAction;
   msg: IncomingMessage;
-  /** 从「归档后去向」菜单发起：成功后不再需要必选去向。 */
-  fromDestination: boolean;
   at: number;
 }
 
@@ -236,7 +237,7 @@ const heldMessages: IncomingMessage[] = [];
 // 旧实例 session_shutdown 停 bot 时要用它释放占用。
 let disarmConfirmGate: (() => void) | undefined;
 
-// 会话控制方法（newSession / switchSession）只存在于**命令** ctx（pi 1.4）。事件 handler
+// 会话控制方法（newSession / switchSession）只存在于**命令** ctx（pi 1.4 起）。事件 handler
 // 拿不到命令 ctx，唯一官方通道是把这个内部命令经 sendUserMessage 派发：pi 会用
 // runner.createCommandContext() 调它的 handler（agent-session.js `_tryExecuteExtensionCommand`），
 // 拿到新鲜命令 ctx。请求体带动作类型，新建与切入共用同一条通道（ADR-0018）。
@@ -308,7 +309,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
   );
 
   // 微信可恢复名单（ADR-0018 / 0019）：按工作目录持久化，名单引用原生 pi 会话文件。
-  let rosterLoaded = false;
+  let rosterLoading: Promise<void> | null = null;
   const rosterStore = createRosterStore(
     join(getAgentDir(), "wechat-roster.json"),
     (e) => log.error("roster store error", { error: String(e) }),
@@ -570,9 +571,10 @@ export default function wechatBridge(pi: ExtensionAPI) {
   }
 
   async function ensureRosterLoaded(): Promise<void> {
-    if (rosterLoaded) return;
-    rosterLoaded = true;
-    await rosterStore.load();
+    // 只载入一次：重入时返回同一个 promise，而不是先置标志再 await——否则后来的调用者
+    // 会在载入完成前拿到空名单，并用它把整份文件（含其它工作目录）覆写成只剩本目录。
+    rosterLoading ??= rosterStore.load();
+    await rosterLoading;
   }
 
   /** 会话文件的展示名与条数（pi 原生选择器口径），列表与入名单都用它。 */
@@ -635,7 +637,10 @@ export default function wechatBridge(pi: ExtensionAPI) {
   /** 切换还在路上（已受理未完成）：此间到达的正文既不派发也不归组。 */
   function isSwitchPending(): boolean {
     if (pendingAfterReconnect?.kind === "switch") return true;
-    return pendingReplace?.action.kind === "switch";
+    if (pendingReplace?.action.kind !== "switch") return false;
+    // 派发是「发后不管」：handler 可能永远不执行（实例被 TUI 切换 / `/reload` 重建）。
+    // 超过 TTL 的残留请求不得把后续正文无限期暂存。
+    return Date.now() - pendingReplace.at <= PENDING_REPLACE_TTL_MS;
   }
 
   /** 撤掉内存去重键后暂存：目标会话就绪后重新走完整派发，平台重投也不会被误判重复。 */
@@ -684,6 +689,8 @@ export default function wechatBridge(pi: ExtensionAPI) {
     msg: IncomingMessage,
   ): Promise<void> {
     const entries = (await menuEntries(ctx, rosterStore.workspace(ctx.cwd), currentSessionPath(ctx))).slice(0, 4);
+    // 先送达再认编号：发不出去就不该让下一个数字触发动作（ADR-0020）。
+    await sendTextReply(msg, buildDestinationMenu(entries));
     pendingOptions = {
       stage: "archive-destination",
       options: createWechatOptionSet<OptionAction>([
@@ -694,7 +701,6 @@ export default function wechatBridge(pi: ExtensionAPI) {
         { number: 5, value: { kind: "new" as const } },
       ]),
     };
-    await sendTextReply(msg, buildDestinationMenu(entries));
   }
 
   function internalCommandReady(): boolean {
@@ -727,7 +733,6 @@ export default function wechatBridge(pi: ExtensionAPI) {
   async function requestReplace(
     action: ReplaceAction,
     msg: IncomingMessage,
-    fromDestination: boolean,
   ): Promise<void> {
     const refusal = replaceRefusal();
     if (refusal) {
@@ -745,7 +750,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
       await sendTextReply(msg, buildReplaceBusy());
       return;
     }
-    pendingReplace = { action, msg, fromDestination, at: Date.now() };
+    pendingReplace = { action, msg, at: Date.now() };
     // 「已受理」回执放在派发点：handler 可能永远不执行（命令缺失、实例被替换）。
     // 切换不发即时回执——ADR-0021 只允许超过 2 秒时发一次等待提示。
     if (action.kind === "new") {
@@ -769,6 +774,8 @@ export default function wechatBridge(pi: ExtensionAPI) {
         log.warn("session replace abandoned — bridge not connected", {
           kind: request.action.kind,
         });
+        // 受理后暂存的正文既不属于旧会话也不得改投任何会话（ADR-0021）。
+        await dropHeldMessages("replace-abandoned-disconnected");
         return;
       }
       const busy =
@@ -785,6 +792,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
         await sendTextReply(request.msg, buildReplaceAbandoned()).catch((e) =>
           log.warn("replace abandon notice failed", { error: String(e) }),
         );
+        await dropHeldMessages("replace-abandoned-busy");
         return;
       }
       await sleep(REPLACE_IDLE_POLL_MS);
@@ -796,7 +804,6 @@ export default function wechatBridge(pi: ExtensionAPI) {
     log.debug("session replace dispatched", {
       command: INTERNAL_SESSION_COMMAND,
       kind: request.action.kind,
-      fromDestination: request.fromDestination,
     });
     try {
       pi.sendUserMessage(`/${INTERNAL_SESSION_COMMAND}`, {
@@ -809,7 +816,26 @@ export default function wechatBridge(pi: ExtensionAPI) {
         request.msg,
         buildReplaceFailed(e instanceof Error ? e.message : String(e)),
       );
+      await dropHeldMessages("replace-dispatch-failed");
     }
+  }
+
+  /** `/resume` 列表：先送达再认编号（ADR-0020）。首次展示与目标失效后刷新共用同一份。 */
+  async function sendResumeMenu(ctx: ExtensionContext, msg: IncomingMessage): Promise<void> {
+    const current = currentSessionPath(ctx);
+    const roster = rosterStore.workspace(ctx.cwd);
+    const entries = await menuEntries(ctx, roster, current);
+    await sendTextReply(msg, buildResumeMenu(entries));
+    pendingOptions = {
+      stage: "resume",
+      options: createWechatOptionSet<OptionAction>(
+        entries.map((entry) => ({
+          number: entry.number,
+          value: { kind: "switch" as const, path: entry.path, label: entry.label },
+        })),
+      ),
+    };
+    log.info("resume menu sent", { listed: entries.length, busy: !ctx.isIdle() });
   }
 
   /** 选项命中后的动作：会话操作都在这里收口，不进 Turn。 */
@@ -817,7 +843,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
     action: OptionAction,
     msg: IncomingMessage,
     ctx: ExtensionContext,
-    fromDestination: boolean,
+    stage: "resume" | "archive-confirm" | "archive-destination",
   ): Promise<void> {
     switch (action.kind) {
       case "switch": {
@@ -825,23 +851,56 @@ export default function wechatBridge(pi: ExtensionAPI) {
           await sendTextReply(msg, buildAlreadyHere());
           return;
         }
+        // ADR-0020：编号绑定展示时的目标，执行前另行校验目标仍有效。
+        if (!isListed(rosterStore.workspace(ctx.cwd), action.path)) {
+          log.warn("session option target no longer listed", { stage });
+          if (stage === "archive-destination") {
+            // 必选步骤保留待定状态，只重发选项。
+            await sendDestinationMenu(ctx, msg);
+            return;
+          }
+          await sendTextReply(msg, buildTargetExpired());
+          await sendResumeMenu(ctx, msg);
+          return;
+        }
         await requestReplace(
           { kind: "switch", sessionPath: action.path, label: action.label },
           msg,
-          fromDestination,
         );
         return;
       }
       case "new": {
-        await requestReplace({ kind: "new" }, msg, fromDestination);
+        await requestReplace({ kind: "new" }, msg);
         return;
       }
       case "archive-confirm": {
         const current = currentSessionPath(ctx);
-        const result = rosterStore.update(ctx.cwd, (roster) => archiveSession(roster, current).roster);
+        const listed = rosterStore.workspace(ctx.cwd).sessions.length;
+        let released = false;
+        let archived: WorkspaceRoster;
+        // ADR-0018：归档与「进入去向选择」要在一次持久化更新里生效，写入成功后才回执。
+        try {
+          archived = await rosterStore.updatePersisted(ctx.cwd, (before) => {
+            const result = archiveSession(before, current);
+            released = result.released;
+            return result.roster;
+          });
+        } catch (e) {
+          log.error("session archive not persisted", { error: String(e) });
+          await sendTextReply(msg, buildArchiveNotPersisted());
+          return;
+        }
+        if (!released) {
+          // 展示确认提示后当前会话已变（如 TUI 切走）：没有名额可释放，不得谎报已归档、
+          // 也不得进入去向选择（ADR-0018）。
+          log.warn("session archive had nothing to release", { listedBefore: listed });
+          await sendTextReply(msg, buildArchiveNothingToRelease());
+          return;
+        }
         log.info("session archived", {
-          archived: result.archived.length,
-          listed: result.sessions.length,
+          listedBefore: listed,
+          archived: archived.archived.length,
+          listed: archived.sessions.length,
         });
         await sendDestinationMenu(ctx, msg);
         return;
@@ -880,7 +939,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
         await sendTextReply(msg, buildOptionCancelled());
         return true;
       }
-      await runOptionAction(resolution.value, msg, ctx, stage === "archive-destination");
+      await runOptionAction(resolution.value, msg, ctx, stage);
       return true;
     }
 
@@ -1321,16 +1380,9 @@ export default function wechatBridge(pi: ExtensionAPI) {
   // ── Native command handlers ──────────────────────────────────────────
 
   /**
-   * 真正的 /new：由内部命令 handler 调用，拿到的是**命令级** ctx（含 newSession）。
-   *
-   * 为什么绕一圈：pi 1.4 把 newSession/switchSession/fork 只挂在 ExtensionCommandContext 上，
-   * 而桥日常持有的是事件 ctx（session_start / bot 回调）——会话替换后重连的实例里
-   * `ctx.newSession` 根本不存在。详见 adr/0014。
-   */
-  /**
    * 真正的会话替换（新建或切入）：由内部命令 handler 调用，拿到的是**命令级** ctx。
    *
-   * 为什么绕一圈：pi 1.4 把 newSession/switchSession/fork 只挂在 ExtensionCommandContext 上，
+   * 为什么绕一圈：pi 1.4 起，`newSession`/`switchSession`/`fork` 只挂在 `ExtensionCommandContext` 上，
    * 而桥日常持有的是事件 ctx（session_start / bot 回调）——会话替换后重连的实例里
    * `ctx.newSession` 根本不存在。详见 adr/0014。
    */
@@ -1463,24 +1515,11 @@ export default function wechatBridge(pi: ExtensionAPI) {
           await sendTextReply(msg, buildRosterFull(blocker === "full-current-listed"));
           return false;
         }
-        await requestReplace({ kind: "new" }, msg, false);
+        await requestReplace({ kind: "new" }, msg);
         return false;
       }
       case "resume": {
-        const current = currentSessionPath(ctx);
-        const roster = rosterStore.workspace(ctx.cwd);
-        const entries = await menuEntries(ctx, roster, current);
-        pendingOptions = {
-          stage: "resume",
-          options: createWechatOptionSet<OptionAction>(
-            entries.map((entry) => ({
-              number: entry.number,
-              value: { kind: "switch" as const, path: entry.path, label: entry.label },
-            })),
-          ),
-        };
-        log.info("resume menu sent", { listed: entries.length, busy: !ctx.isIdle() });
-        await sendTextReply(msg, buildResumeMenu(entries));
+        await sendResumeMenu(ctx, msg);
         return false;
       }
       case "archive": {
@@ -1496,6 +1535,11 @@ export default function wechatBridge(pi: ExtensionAPI) {
           return false;
         }
         const infos = await sessionInfos(ctx.cwd);
+        // 先送达再认编号（ADR-0020）：确认提示没发出去，就不该受理 1 / 0。
+        await sendTextReply(
+          msg,
+          buildArchiveConfirm(labelFor(infos.get(current!), current!)),
+        );
         pendingOptions = {
           stage: "archive-confirm",
           options: createWechatOptionSet<OptionAction>(
@@ -1503,10 +1547,6 @@ export default function wechatBridge(pi: ExtensionAPI) {
             [0],
           ),
         };
-        await sendTextReply(
-          msg,
-          buildArchiveConfirm(labelFor(infos.get(current!), current!)),
-        );
         return false;
       }
       case "help": {
@@ -1742,7 +1782,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
     );
 
     if (intent.kind === "native") {
-      // /new 派发后会话随时会被替换、旧 ctx 随即 invalidate（pi 1.4 dispose →
+      // /new 派发后会话随时会被替换、旧 ctx 随即 invalidate（pi 1.4 起 dispose →
       // runner.invalidate），而替换完成时机不可观测（sendUserMessage 是发后不管）。
       // 因此由返回值告知「ctx 已不可再用」，直接退出，别再用 stale ctx 刷状态。
       const handled = await handleNativeCommand(intent.id, msg, ctx);
@@ -2475,7 +2515,15 @@ export default function wechatBridge(pi: ExtensionAPI) {
 
   // ── /wechat command ──────────────────────────────────────────────────
 
-  const startWechat = async (_args: string | undefined, ctx: ExtensionContext) => {
+  // 连接意图（ADR-0019）：自动连接必须在进入扫码前停下，不能只隐藏二维码；
+  // 手动 /wechat 才允许走完整登录流程（含扫码）。
+  type LoginIntent = "manual" | "auto";
+
+  const startWechat = async (
+    _args: string | undefined,
+    ctx: ExtensionContext,
+    intent: LoginIntent = "manual",
+  ) => {
     if (stopping) await stopping;
     if (connected && bot) {
       const action = await ctx.ui.select("WeChat is connected", [
@@ -2493,6 +2541,18 @@ export default function wechatBridge(pi: ExtensionAPI) {
         const done = shutdownBot();
         updateStatus(ctx);
         await done;
+        // ADR-0019：只有主动 Disconnect 撤销本目录的持久启用状态（不动凭证、名单与待定去向）。
+        // 写盘失败要让用户看得见：否则下次 /reload 或重启仍会自动连回来。
+        try {
+          await rosterStore.updatePersisted(ctx.cwd, (roster) => markEnabled(roster, false));
+          log.info("workspace disabled for WeChat", { cwd: ctx.cwd });
+        } catch (e) {
+          log.error("workspace disable not persisted", { error: String(e) });
+          ctx.ui.notify(
+            "微信已断开，但「此目录自动连接」的关闭状态没能写盘，重启后可能仍会自动连接。",
+            "warning",
+          );
+        }
         ctx.ui.setStatus("wechat", undefined);
         ctx.ui.notify("WeChat disconnected", "info");
         log.info("disconnected");
@@ -2528,7 +2588,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
     }
     localTransportOwner = transportOwner;
     connecting = true;
-    starting = connectTransport(ctx);
+    starting = connectTransport(ctx, intent);
     try {
       await starting;
     } finally {
@@ -2538,7 +2598,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
     }
   };
 
-  async function connectTransport(ctx: ExtensionContext): Promise<void> {
+  async function connectTransport(ctx: ExtensionContext, intent: LoginIntent): Promise<void> {
     // 名单必须先载入：无包文件时写盘会覆盖已有名单（ADR-0018）。
     await ensureRosterLoaded();
     // 单例锁（adr/0017）：一个 pi 进程最多持有一份微信传输。SDK 的游标存在共享的
@@ -2622,6 +2682,8 @@ export default function wechatBridge(pi: ExtensionAPI) {
     updateStatus(ctx);
 
     loginAbort = new AbortController();
+    // 自动连接需要重新扫码时就地停下（ADR-0019）：下面的 onQrUrl 会置此标志并 abort。
+    let abortedForReauth = false;
     try {
       const creds = await bot.login({
         force: false,
@@ -2629,6 +2691,19 @@ export default function wechatBridge(pi: ExtensionAPI) {
         callbacks: {
           onQrUrl: (url) => {
             if (stopping) return;
+            if (intent === "auto") {
+              // 「不能只隐藏二维码」：不打印、不等待，直接收手，把重新扫码留给用户手动 /wechat。
+              abortedForReauth = true;
+              log.info("auto-connect stopped before QR — re-authentication required", {
+                cwd: ctx.cwd,
+              });
+              ctx.ui.notify(
+                "微信自动连接已跳过：本地凭证需要重新扫码。请手动执行 /wechat。",
+                "info",
+              );
+              loginAbort?.abort();
+              return;
+            }
             qrTerminal.generate(url, { small: true }, (qr: string) => {
               process.stderr.write("\n");
               process.stderr.write("  📱 Scan this QR code in WeChat:\n\n");
@@ -2660,9 +2735,11 @@ export default function wechatBridge(pi: ExtensionAPI) {
         ? (await sessionInfos(ctx.cwd)).get(connectedSession)
         : undefined;
       const admission = rosterStore.update(ctx.cwd, (roster) => {
+        // 「已初始化」是独立事实（ADR-0018）：主动 Disconnect 会撤销 enabled，
+        // 但已初始化的空名单不该在重连时把当前会话重新纳入。
         const enabled = markEnabled(roster);
         // 拿不到会话路径时只记启用状态：空路径入名单会让后续正文全被「不在名单」拦下。
-        if (!connectedSession) return enabled;
+        if (!connectedSession || roster.initialized) return enabled;
         return admitCurrent(enabled, {
           path: connectedSession,
           label: labelFor(connectedInfo, connectedSession),
@@ -2802,12 +2879,19 @@ export default function wechatBridge(pi: ExtensionAPI) {
       await seen.flush();
       // 登录失败也要放掉单例锁，否则下次连接会看到自己的残锁（adr/0017）。
       await releaseHeldLock();
-      bridgeError = e instanceof Error ? e.message : String(e);
+      bridgeError = abortedForReauth
+        ? "WeChat auto-connect skipped — re-authentication required"
+        : e instanceof Error
+          ? e.message
+          : String(e);
       updateStatus(ctx);
-      ctx.ui.notify(
-        `Login failed: ${e instanceof Error ? e.message : e}`,
-        "error",
-      );
+      if (!abortedForReauth) {
+        // 自动停在扫码前不是失败：上面已经提示过手动 /wechat，不要报「Login failed」。
+        ctx.ui.notify(
+          `Login failed: ${e instanceof Error ? e.message : e}`,
+          "error",
+        );
+      }
       bot = null;
     } finally {
       loginAbort = null;
@@ -2913,6 +2997,14 @@ export default function wechatBridge(pi: ExtensionAPI) {
     // 同进程重连后平台重投的那条会被判成重复而静默丢掉（adr/0015）。
     for (const dropped of pendingTurns) forgetClientIdList(dropped.clientIds ?? []);
     pendingTurns.length = 0;
+    // 选项不跨重连保留（ADR-0020）：重连后旧映射不得再被数字命中。
+    if (pendingOptions) {
+      log.info("session options cleared on disconnect", { stage: pendingOptions.stage });
+      pendingOptions = null;
+    }
+    // 没有在飞的切换交接时，暂存正文不该跨连接存活（ADR-0021：不得改投任何会话）。
+    // 在飞的交接（pendingAfterReconnect）则必须保住它们，由新实例的 session_start 放行。
+    if (!pendingAfterReconnect) void dropHeldMessages("disconnect-without-handoff");
     noteQueueDepth();
     // in-flight 的 turn 也没结算（settleTurn 是唯一的落盘点），去重键同样要撤：
     // 不撤的话它既没送到用户、又会被判成「见过」，是双输。
@@ -2943,18 +3035,31 @@ export default function wechatBridge(pi: ExtensionAPI) {
     timeoutTimer?.disarm();
     timeoutTimer = null;
     clearSwitchWaitNotice();
+    // 未执行的替换请求不跨实例存活（ADR-0021 只允许 pendingAfterReconnect 跨这道缝）：
+    // 留着会让新实例的 isSwitchPending() 持续为真，把后续正文全部静默暂存。
+    if (pendingReplace) {
+      log.warn("session replace request dropped on shutdown", {
+        kind: pendingReplace.action.kind,
+      });
+      pendingReplace = null;
+    }
     await shutdownBot();
   });
 
-  /** 会话替换完成后记账（ADR-0018）：新建占名额、切入则前移最近访问，两种都清掉待定去向。 */
+  /**
+   * 会话替换完成后记账（ADR-0018）：新建占名额、切入则前移最近访问，两种都清掉待定去向。
+   *
+   * 返回 `true` 仅当名单**已确实写入磁盘且目标在名单里**；否则调用方不得宣告交接完成、
+   * 也不得放行等待中的正文。
+   */
   async function creditSessionAfterReplace(
     ctx: ExtensionContext,
     kind: "new-ack" | "switch",
-  ): Promise<void> {
+  ): Promise<boolean> {
     const current = currentSessionPath(ctx);
     if (!current) {
       log.warn("session not credited to roster — current session path unavailable", { kind });
-      return;
+      return false;
     }
     const infos = await sessionInfos(ctx.cwd);
     const info = infos.get(current);
@@ -2966,21 +3071,33 @@ export default function wechatBridge(pi: ExtensionAPI) {
     };
     let credited = true;
     let reason: string | undefined;
-    const roster = rosterStore.update(ctx.cwd, (before) => {
-      if (kind === "new-ack") {
-        const result = addSession(before, entry);
-        credited = result.added;
-        reason = result.reason;
-        return setPendingDestination(result.roster, false);
-      }
-      return setPendingDestination(touchSession(before, current, entry.lastVisitedAt, entry.messageCount), false);
-    });
+    let roster: WorkspaceRoster;
+    try {
+      roster = await rosterStore.updatePersisted(ctx.cwd, (before) => {
+        if (kind === "new-ack") {
+          const result = addSession(before, entry);
+          credited = result.added;
+          reason = result.reason;
+          return setPendingDestination(result.roster, false);
+        }
+        // 切入也要确认目标确实在名单里（ADR-0018 / 0021）：不在名单时 touchSession 原样返回，
+        // 此时不得当作交接完成去发分隔提示。
+        const touched = touchSession(before, current, entry.lastVisitedAt, entry.messageCount);
+        credited = isListed(touched, current);
+        if (!credited) reason = "not-listed";
+        return setPendingDestination(touched, false);
+      });
+    } catch (e) {
+      log.error("session replace credit not persisted", { kind, error: String(e) });
+      return false;
+    }
     log.info("session replace credited", {
       kind,
       credited,
       reason,
       listed: roster.sessions.length,
     });
+    return credited;
   }
 
   /** 已启用目录且拿得到凭证时才自动连接（ADR-0019）：缺凭证不主动弹扫码。 */
@@ -2988,7 +3105,10 @@ export default function wechatBridge(pi: ExtensionAPI) {
     try {
       const raw = await readFile(join(storageDir, "credentials.json"), "utf-8");
       return raw.trim() !== "";
-    } catch {
+    } catch (e) {
+      // 只有「文件不存在」才算没凭证；权限 / IO 错误不能静默变成「用户没登录过」。
+      if ((e as { code?: string }).code === "ENOENT") return false;
+      log.warn("auto-connect credentials probe failed", { error: String(e) });
       return false;
     }
   }
@@ -3002,12 +3122,21 @@ export default function wechatBridge(pi: ExtensionAPI) {
       clearSwitchWaitNotice();
       // 新会话已就绪：用存储的凭证免扫码重登，恢复桥接。
       await startWechat(undefined, ctx);
-      await creditSessionAfterReplace(ctx, after.kind);
+      const credited = await creditSessionAfterReplace(ctx, after.kind);
       if (!connected || !bot) {
         log.warn("session replace notification skipped — bridge not connected", {
           kind: after.kind,
         });
         await dropHeldMessages("reconnect-failed");
+        return;
+      }
+      if (!credited) {
+        // ADR-0018：入列/记账未落盘就不宣告交接完成，也不提前放行正文。
+        log.error("session replace not credited — handoff not announced", { kind: after.kind });
+        await sendTextReply(after.reply, buildHandoffNotCredited()).catch((e) =>
+          log.warn("handoff notice failed", { error: String(e) }),
+        );
+        await dropHeldMessages("roster-credit-failed");
         return;
       }
       if (after.kind === "new-ack") {
@@ -3037,9 +3166,9 @@ export default function wechatBridge(pi: ExtensionAPI) {
     if (rosterStore.workspace(ctx.cwd).enabled && !connecting) {
       if (await hasStoredCredentials()) {
         log.info("auto-connect enabled workspace");
-        await startWechat(undefined, ctx);
+        await startWechat(undefined, ctx, "auto");
       } else {
-        log.info("auto-connect skipped — no stored credentials");
+        log.info("auto-connect skipped — no usable stored credentials");
       }
     }
   });

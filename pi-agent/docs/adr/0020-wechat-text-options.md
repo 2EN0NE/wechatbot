@@ -1,6 +1,6 @@
 # 20 — 微信文字选项由桥处理，不写入 pi 对话历史
 
-- Status: proposed
+- Status: accepted
 - 相关：[ADR-0007 命令穿透](0007-command-passthrough.md)、[ADR-0016 来源与呈现](0016-origin-vs-presentation.md)、[ADR-0018 微信可恢复列表](0018-wechat-session-navigation.md)、[ADR-0021 切换边界](0021-wechat-session-switch-boundary.md)
 
 ## 决策

@@ -1,6 +1,6 @@
 # 18 — 微信只维护可恢复列表，pi 持有原生会话历史
 
-- Status: proposed
+- Status: accepted
 - 相关：[ADR-0019 自动连接](0019-wechat-workspace-auto-connect.md)、[ADR-0020 微信文字选项](0020-wechat-text-options.md)、[ADR-0021 切换边界](0021-wechat-session-switch-boundary.md)
 
 ## 决策
@@ -18,4 +18,14 @@
 
 不自动淘汰意味着五个名额用完后，用户必须主动移除一个恢复入口；归档之后仍可从 pi 本地访问原始历史，但不能从微信选回。TUI 切入列表外会话也不会把手机聊天自动接过去。
 
+回执以写盘成功为前提：归档确认与「会话入列后发切换通知」都走 `roster-store.updatePersisted()`——写失败回滚内存、不宣告成功，微信收到「没能写入磁盘」而不是「已归档/已切换」。回归见 [`test/roster-store.test.ts`](../../test/roster-store.test.ts)（写失败抛错并回滚）与 [`test/index.test.ts`](../../test/index.test.ts)（归档与记账写盘失败时不谎报、不放行正文）。
+
 验证：两个工作目录的列表互不影响；当前计入五个名额；仅查看列表或从 TUI 切入不改变排序；满额且当前在列表外时，按「恢复 → 归档 → 新建」可释放并使用一个名额；取消归档不释放名额；确认归档后原 pi 文件仍在、已归档会话不再出现在列表中；归档最后一个会话后重连，列表仍为空并要求选定去向；注入归档状态写入失败，确认列表和待定去向不发生部分更新；延迟新会话入列，确认分隔通知和等待正文均不会先于列表更新。列表变更记录在 `~/.pi/logs/wechat_<日期>.log`，不记录会话正文。
+
+## 事后补充（2026-11-24）：「已初始化」是独立持久字段
+
+原文要求「已初始化的空列表也是有效状态……主动断开后手动重连均不重新初始化」，但没规定怎么记录「已初始化」。落地时曾拿 `enabled`（[ADR-0019](0019-wechat-workspace-auto-connect.md) 的自动连接授权）兼任，这是错的：主动 `Disconnect` 会撤销 `enabled`，于是「归档掉最后一个会话 → Disconnect → 在 TUI 换到另一个会话 → 手动 `/wechat`」会把这个从未被选中的会话重新纳入名单。
+
+改为 `workspace.initialized`：只在首次启用成功时由 `admitCurrent()` 置真，之后与 `enabled` 互不推导。旧文件没有该字段时按「`enabled` 为真即已初始化」一次性迁移——`enabled` 只可能在一次成功连接后置真，那时首次纳入必然已发生。回归见 [`test/roster.test.ts`](../../test/roster.test.ts)（迁移与 `admitCurrent` 语义）与 [`test/index.test.ts`](../../test/index.test.ts)（Disconnect 后手动重连不重新纳入）。
+
+另外，`archiveSession()` 的 `released` 必须被消费：确认提示展示后当前会话可能已变（TUI 切走），此时写盘无变化，回执只能是「没有名额可释放」，不得进入归档后去向选择。
