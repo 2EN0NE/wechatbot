@@ -60,6 +60,12 @@
 
 ## 版本策略
 
-- 仓库级 changelog 版本与各子包（pi-agent、nodejs、python、golang、rust）的 package 版本是两套独立体系，互不耦合。
+决策记录见 [`docs/adr/0001-versioning.md`](adr/0001-versioning.md)；发版要改哪几处的清单在 `AGENTS.md`。
+
+- 仓库级 changelog 版本（`vX.Y.Z` tag + release notes）与各子包（pi-agent、nodejs、python、golang、rust）的 package 版本是两套独立体系，互不耦合。
+- 子包版本线已重置为 `0.1.0`：nodejs / python / rust / pi-agent 写清单，golang 用 `golang/v0.1.0` tag；此前的子包版本不构成兼容承诺。
+- 协议客户端自称（`channel_version` / `iLink-App-ClientVersion` / `bot_agent`）取自独立常量，不再从包版本推导。
+- 当前不向任何公共 registry 发布（纯自用，仅保留 CI 与 release）；这些包名 / scope / module path 仍属上游，发布前必须先改名。
+- 子包 tag 必须带前缀（`node-v*` / `py-v*` / `pi-agent-v*` / `golang/v*`），不得打裸 `v*`（会改写仓库级 release notes）。
 - 发版触发：push `v*` tag → `release.yml` 从 `CHANGELOG.md` 提取 `## vX.Y.Z` 段落作为 release notes，创建 GitHub release。
 - 各语言 SDK / pi-agent 的 npm / PyPI / crate 发布流程已移除（当前纯自用，仅保留 CI 与 release）。
