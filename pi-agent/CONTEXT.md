@@ -67,7 +67,7 @@ _Avoid_: always-on, protected command
 _Avoid_: option, preference, config item
 
 **Welcome message（欢迎语）**：
-每次（重）连接后，某微信用户首条入站消息触发的一次性 `/help` 回发；同一连接期内该用户至多收到一次。用于规避「无 context_token 无法主动推送」的平台限制。
+每次（重）连接后，授权发送者首条入站消息触发的一次性 `/help` 回发；同一连接期内该用户至多收到一次。用于规避「无 context_token 无法主动推送」的平台限制。
 _Avoid_: greeting, onboarding message
 
 **Sender allowlist（发送者白名单）**：

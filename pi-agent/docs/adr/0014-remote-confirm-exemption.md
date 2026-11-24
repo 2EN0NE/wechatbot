@@ -1,5 +1,6 @@
 # 14 — 远端豁免接入：`/new` 不再被 TUI 确认框拦住
 
+- Status: accepted
 - 状态：**已接受**（2026-10-27）
 - 相关：nano-pi-agent-creator `docs/adr/0068-remote-mode-confirm-exemption-cwd-scoped.md`（机制与接口）、permission-gate 外部确认 ADR-0028（弱桥接形态先例）、本仓库 `adr/0004`（`/new` 依赖 `ctx.newSession()`）、`adr/0007`（命令穿透）
 
@@ -167,3 +168,7 @@ pi 1.4 起 `AgentSession.dispose()` 会 `invalidate` 旧 runner（`dist/core/age
    现在记录 `confirm gate disarm failed` 后继续清理 —— 该处已是断开边界，没有可返回的错误通道。
 5. **`confirmGateLastError()` 不再粘滞**：`confirmGateMode()` 的两个早退分支（接口缺失 / 无许可）
    也清空 `lastProbeError`，避免把「没带 `--unattended-confirm`」误报成「接口实现抛错」。
+
+## 事后补充（2026-11-24）：连接重入的现行依据
+
+本条只决定微信桥如何接入 pi 的远端确认豁免。登录中重复执行 `/wechat` 时，[ADR-0017](0017-bridge-singleton-lock.md) 的入口拒绝规则优先于「补充 3」中的并发登录假设：第二次不会进入登录或 `arm()`。先释放再占用仍约束允许执行的 `arm()` 路径，不应据此放行连接重入。

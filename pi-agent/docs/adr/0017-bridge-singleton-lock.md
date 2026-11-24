@@ -1,5 +1,7 @@
 # 单例锁：同进程接管、跨进程拒绝、无法证明时保守拒抢
 
+- Status: accepted
+
 SDK 把长轮询游标 `get_updates_buf` 持久化在共享的 FileStorage key 里（`nodejs/src/messaging/poller.ts`）。两个 pi 进程各自 `poll` 会互相推进游标——后果不是「抢消息」，而是**双向静默丢消息**：A 推进游标后，B 下次带新游标拉取，中间那段更新对 B 根本不存在，反之亦然。桥接层没有任何 instance / lock 概念，所以这个坑今天完全敞开。
 
 锁的**作用域**是「一个进程一份微信传输」，不是「一个账号」。两者等价，因为 SDK 的 FileStorage 默认目录是单账号全局状态（游标、context token、typing 缓存都在里面），没有 per-account 分区。这点决定了加锁时机：**必须在 login 之前**——`login()` 本身会写凭证，会话过期的重登路径还会 `poller.resetCursor()`（`nodejs/src/core/client.ts:629`、`:665`），等拿到 accountId 再加锁已经晚了。
@@ -27,3 +29,7 @@ SDK 把长轮询游标 `get_updates_buf` 持久化在共享的 FileStorage key �
 明确**不抄** `docs/multi-instance-bus.md` 那套 leader/follower + IPC + 心跳 + 槽位轮转（727 行）：它是为「多个 pi 实例共用一个 bot、每个实例带自己的论坛话题」设计的；我们是单进程、单账号，需要的是「别人别进来」，不是「进来之后怎么分工」。
 
 触发重评的条件：真的出现「多个 pi 实例需要共用同一个微信账号并且都要收发」的需求。届时先重读本 ADR——它是否决该方向的依据，不是遗漏。
+
+## 事后补充（2026-11-24）：落地判据
+
+用 [`test/bridge-lock.test.ts`](../../test/bridge-lock.test.ts) 验证两个竞争者只有一个能接管、旧租约不能删除新锁；用 [`test/index.test.ts`](../../test/index.test.ts) 验证关停未完成不释放锁（见 [ADR-0002](0002-shutdown-stays-in-extension.md)）。[ADR-0019](0019-wechat-workspace-auto-connect.md) 若获采纳，自动连接同样先过此锁，不按工作目录拆分传输锁。

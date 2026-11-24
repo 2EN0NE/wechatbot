@@ -1,5 +1,7 @@
 # 桥的观测策略：日志为唯一真源，阈值跨越事件而非定时采样，告警不占微信通道
 
+- Status: accepted
+
 日志已有 21 类事件（`message received` / `sent turn to pi` / `reply sent` / `replayed turn from journal` / `inactivity timeout notified` / `message dropped — …` / `failed to send turn to pi after retries` …），事件级真相基本齐全。缺的只有三样：队列深度（状态量，不是事件量）、深度阈值跨越（堆积到几条毫无记录）、以及 journal 的 admit / settle 可见性（只在出错时记 `journal error`，正常准入与结算零日志——而"这轮 admit 到底有没有落盘"正是 Replay 验证最需要的证据）。
 
 决策三条：
@@ -15,3 +17,7 @@
 **这是一个刻意偏离直觉的选择**：未来若要加 metrics 文件或微信告警，先重读本 ADR——两者都是"看似合理"的动作，前者制造第二真相源（必然与日志漂移），后者稀释 ADR-0006 的通知价值。
 
 触发重评的条件：出现"需要跨会话统计趋势"的真实需求（例如要判断桥多久卡一次）。届时形态应是 journal 同族的追加式 JSONL 事件流，而不是一个新的 metrics 文件格式。
+
+## 事后补充（2026-11-24）：观测契约的范围与验证
+
+本条决定的是桥的诊断证据以日志为准；阈值事件、进程内计数和不额外发微信告警是这一契约的三个落点。它不改变 [ADR-0011](0011-bridge-journal.md) 以 Journal 为回放权威的规则。`/status` 不能跨重启累计，阈值之间的波动也无法从日志重建。用 [`test/metrics.test.ts`](../../test/metrics.test.ts) 验证越过 3、10 后才记阈值事件，从未越阈不记归零；真机核对日志及 TUI 状态，不新增微信队列告警。

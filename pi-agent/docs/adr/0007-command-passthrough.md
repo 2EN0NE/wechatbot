@@ -1,5 +1,7 @@
 # 命令穿透模型：原生重实现 + 插件分级，默认关、三命令豁免
 
+- Status: accepted
+
 微信端「命令」不把 pi 的 /** 命令原样转发执行，因为内置命令是交互式的（弹 TUI 面板，微信用户无法作答）、扩展命令的 handler 输出走 `ctx.ui` / `pi.sendMessage` 回不到微信。桥改为分两类：
 
 - **原生命令**（stop/esc、compact、new、status、help）：桥逐个重实现其微信行为（调 `ctx.abort` / `ctx.compact` / `ctx.newSession` / 拼状态文本）。
@@ -10,3 +12,9 @@
 配置持久化到 `wechatbot.json`：用户级 `~/.pi/agent/wechatbot.json`（每条 开/关，默认关）、项目级 `join(ctx.cwd, CONFIG_DIR_NAME, "wechatbot.json")`（每条 继承/开/关，默认继承）；生效值取项目级非「继承」值，否则落回用户级。超时阈值同文件、同继承逻辑。
 
 为什么用三级状态而非项目级简单覆盖：三级状态能同时表达「某项目关掉某命令」与「某项目沿用全局」，与 pi 自身 `settings.json` 的全局/项目心智一致。
+
+## 事后补充（2026-11-24）：默认值与会话操作例外
+
+原文「默认全关」是通用默认策略，不覆盖三条豁免，也不覆盖 [ADR-0009](0009-help-user-facing.md) 指定的 `/help` 默认开启。`/status` 仍默认关闭。用 [`test/commands.test.ts`](../../test/commands.test.ts) 与 [`test/settings.test.ts`](../../test/settings.test.ts) 验证原生与插件的识别、豁免和项目设置的继承。
+
+[ADR-0020](0020-wechat-text-options.md) 若获采纳，只有归档后去向选择期间直接输入 `/new` 才改为重发选项；这不是关闭该豁免命令，也不改变普通 `/new` 的路由。
