@@ -3477,9 +3477,13 @@ describe("微信端 /reload（代理到 pi 的 reload）", () => {
 
     await bot().onMessageCb(makeMsg("/help"));
 
-    const help = replyTexts().find((t) => t.includes("微信端命令"))!;
+    const help = replyTexts().find((t) => t.includes("基础命令（任何时候可用）"))!;
     expect(help).toContain("/reload");
     expect(help).toContain("重载扩展");
+    // 基础命令与动态技能/插件命令分段：/reload 属于前者，且动态段为空时写明。
+    const dynamicStart = help.indexOf("当前项目可用的技能 / 插件命令");
+    expect(dynamicStart).toBeGreaterThan(help.indexOf("/reload"));
+    expect(help.slice(dynamicStart)).toContain("（当前项目没有可用的技能 / 插件命令）");
     // 内部命令对用户不可见：既不当插件命令列出，也不能被"穿透"。
     expect(help).not.toContain("wechat-internal-reload");
     expect(help).not.toContain("wechat-internal-session");

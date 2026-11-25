@@ -1,8 +1,9 @@
 /**
  * /help 文案生成（纯逻辑，无 IO / 无 pi 运行时依赖）。
  *
- * 面向微信用户的精简说明：只列影响使用的限制 + 当前已启用命令，
- * 不暴露平台层/桥接层/使用层内部分层。超时槽位按生效值动态拼接。
+ * 面向微信用户的精简说明：只列影响使用的限制 + 当前可用命令，不暴露平台层/桥接层/使用层内部分层。
+ * 命令分两段：**基础命令**（桥恒有的那几条，随时可用）与**当前项目可用的技能 / 插件命令**
+ * （随项目目录与已装扩展变化，同一账号换个目录就可能不一样）。超时槽位按生效值动态拼接。
  * 见 docs/adr/0009-help-user-facing.md。
  */
 
@@ -29,6 +30,11 @@ const USER_NOTES: string[] = [
  "媒体限制：图片可识别；文本类文件读内容，其他只描述；视频只给下载路径",
 ];
 
+/** 基础命令段标题：这几条由桥自己实现，不随项目变。 */
+export const BASE_COMMANDS_HEADING = "基础命令（任何时候可用）：";
+/** 动态段标题：技能 / prompt / 扩展命令跟着项目目录与已装扩展走。 */
+export const DYNAMIC_COMMANDS_HEADING = "当前项目可用的技能 / 插件命令（随项目与扩展变化）：";
+
 export function buildHelpText(opts: HelpTextOptions): string {
  const lines: string[] = ["说明："];
  USER_NOTES.forEach((note, i) => lines.push(`${i + 1}. ${note}`));
@@ -36,8 +42,12 @@ export function buildHelpText(opts: HelpTextOptions): string {
   `6. 不活跃超时：当前 ${opts.timeoutSeconds} 秒无进展会发一次提醒（附最新进度），不中止处理；卡住可发送 stop（或 esc）中止`,
  );
  lines.push("");
- lines.push("微信端命令：");
+ lines.push(BASE_COMMANDS_HEADING);
  for (const c of opts.native) lines.push(`${c.trigger}  ${c.description}`);
+ lines.push("");
+ lines.push(DYNAMIC_COMMANDS_HEADING);
+ // 空段也要说清楚「这里本来可以有什么」，否则用户会以为桥没列全。
+ if (opts.plugin.length === 0) lines.push("（当前项目没有可用的技能 / 插件命令）");
  for (const c of opts.plugin) lines.push(`${c.trigger}  ${c.description}`);
  return lines.join("\n");
 }
