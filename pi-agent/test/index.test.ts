@@ -129,6 +129,7 @@ function makeFakePi() {
   const commandCtx = makeFakeCtx({
     newSession: vi.fn(async () => ({ cancelled: false })),
     switchSession: vi.fn(async () => ({ cancelled: false })),
+    reload: vi.fn(async () => {}),
   });
   // pi 的 sendUserMessage 是「发后不管」：签名返回 void（types.d.ts），扩展命令 handler
   // 在后台跑，失败走 runner.emitError 而非 rejection（loader.js:311）。替身必须保持这个
@@ -3435,6 +3436,174 @@ describe("切换边界的额外分支（ADR-0021）", () => {
     expect(lines[2]).toBe("Q: 上次聊到哪了");
     expect(lines[3]).toBe("");
     expect(lines[4]).toBe("FINAL A: 聊到调仓节奏");
+  });
+});
+
+describe("微信端 /reload（代理到 pi 的 reload）", () => {
+  beforeEach(() => installFakeConfirmGate());
+
+  const roster = () =>
+    mockFiles({
+      "wechat-roster.json": rosterFile([{ path: CURRENT, at: 200 }]),
+    });
+
+  it("空闲时先回执再派发内部命令，由命令 ctx 执行 reload", async () => {
+    roster();
+    const { pi, commands, commandCtx, flushCommands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/reload"));
+    await flushCommands();
+
+    // reload 等价于 TUI 的 /reload：走 ctx.reload()，不是把 "/reload" 当文本送给模型。
+    expect(commandCtx.reload).toHaveBeenCalledTimes(1);
+    expect(
+      vi.mocked(pi.sendUserMessage).mock.calls.some((c: any[]) => String(c[0]).startsWith("/wechat-internal-reload")),
+    ).toBe(true);
+
+    const ack = replyTexts().findIndex((t) => t.includes("正在重载扩展"));
+    expect(ack).toBeGreaterThanOrEqual(0);
+    // 回执必须早于 reload：reload 一开始就会收掉本次连接。
+    const replyOrder = vi.mocked(bot().reply).mock.invocationCallOrder[ack];
+    expect(commandCtx.reload.mock.invocationCallOrder[0]).toBeGreaterThan(replyOrder);
+  });
+
+  it("/help 把它列为原生命令，内部命令不露出", async () => {
+    roster();
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/help"));
+
+    const help = replyTexts().find((t) => t.includes("微信端命令"))!;
+    expect(help).toContain("/reload");
+    expect(help).toContain("重载扩展");
+    // 内部命令对用户不可见：既不当插件命令列出，也不能被"穿透"。
+    expect(help).not.toContain("wechat-internal-reload");
+    expect(help).not.toContain("wechat-internal-session");
+  });
+
+  it("不进 pi 历史、不进 journal、不产生 turn", async () => {
+    roster();
+    vi.mocked(appendFile).mockClear();
+    const { pi, commands, commandCtx, flushCommands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/reload"));
+    await flushCommands();
+
+    expect(commandCtx.reload).toHaveBeenCalledTimes(1);
+    // 用户那条 "/reload" 从不交给 pi：派发出去的只有内部命令（命令 = 不是消息）。
+    const sent = vi.mocked(pi.sendUserMessage).mock.calls.map((c: any[]) => String(c[0]));
+    expect(sent).toContain("/wechat-internal-reload");
+    expect(sent).not.toContain("/reload");
+    // 没有 turn 入队，也没有 journal 准入记录。
+    expect(
+      vi.mocked(pi.sendUserMessage).mock.calls.filter((c: any[]) => c[1]?.deliverAs === "followUp"),
+    ).toHaveLength(0);
+    const journalAdmits = vi
+      .mocked(appendFile)
+      .mock.calls.filter(
+        (c) => String(c[0]).endsWith("wechat-journal.jsonl") && String(c[1]).includes('"kind":"admitted"'),
+      );
+    expect(journalAdmits).toHaveLength(0);
+  });
+
+  it("会话不在微信名单里也能重载（命令不走名单闸门）", async () => {
+    mockFiles({
+      "wechat-roster.json": rosterFile([{ path: "/sessions/other.jsonl", at: 100 }]),
+    });
+    const { pi, commands, commandCtx, flushCommands } = makeFakePi();
+    const ctx = makeFakeCtx(); // 当前会话 CURRENT 不在名单里
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/reload"));
+    await flushCommands();
+
+    expect(commandCtx.reload).toHaveBeenCalledTimes(1);
+    expect(replyTexts().some((t) => t.includes("不在微信可恢复名单里"))).toBe(false);
+  });
+
+  it("平台重投同一条 /reload 只重载一次（去重键先落盘）", async () => {
+    roster();
+    const { pi, commands, commandCtx, flushCommands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    // 无 client_id 的报文本就无法去重（平台没给身份），所以这里用带身份的报文。
+    const first = wireMsg("/reload", "cid-reload-1", new Date());
+    await bot().onMessageCb(first);
+    await flushCommands();
+    // 同一 client_id 的重投：必须在派发前就落盘记住，否则重载窗口里会再重载一次。
+    await bot().onMessageCb(wireMsg("/reload", "cid-reload-1", new Date()));
+    await flushCommands();
+
+    expect(commandCtx.reload).toHaveBeenCalledTimes(1);
+    expect(h.logCalls.some((c) => c.event === "message dropped — duplicate")).toBe(true);
+
+    // 跨重载有效的那一半是「派发前 persist」：键已进写队列，session_shutdown 的 seen.flush()
+    // 会把它落盘，重载后平台重投才会被当重复丢掉。写是队列式的（不 await），所以这里只断言
+    // 它确实进了 seen 文件、且重载只发生一次；不假装能观测到 persist 与 reload 的先后。
+    const seenWrites = vi
+      .mocked(appendFile)
+      .mock.calls.filter(
+        (c) => String(c[0]).endsWith("wechat-seen.jsonl") && String(c[1]).includes("cid-reload-1"),
+      );
+    expect(seenWrites.length).toBeGreaterThan(0);
+  });
+
+  it("TUI 手敲内部命令不触发重载（只认刚受理的微信请求）", async () => {
+    roster();
+    const { pi, commands, commandCtx } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    // 没有微信请求就直接执行内部命令：必须忽略，不能白给一次重载。
+    await commands.get("wechat-internal-reload")!.handler("", commandCtx);
+
+    expect(commandCtx.reload).not.toHaveBeenCalled();
+    expect(commandCtx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("仅由微信桥调用"),
+      "warning",
+    );
+  });
+
+  it("pi 忙时拒绝：reload 不能在使用中的 agent 上执行", async () => {
+    roster();
+    const { pi, commands, commandCtx } = makeFakePi();
+    const ctx = makeFakeCtx();
+    ctx.isIdle = vi.fn(() => false);
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/reload"));
+
+    expect(commandCtx.reload).not.toHaveBeenCalled();
+    expect(replyTexts().some((t) => t.includes("需要空闲后再做"))).toBe(true);
+  });
+
+  it("会话替换还没交接完成时拒绝：重载会丢掉待发通知与暂存正文", async () => {
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: 200 },
+        { path: OTHER, at: 300 },
+      ]),
+    });
+    const { pi, commands, commandCtx, flushCommands } = makeFakePi();
+    const { ctx, setPath } = navigableCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/resume"));
+    await bot().onMessageCb(makeMsg("1"));
+    await flushCommands();
+    // 此时切换已提交、等 session_start 交接。
+    setPath(OTHER);
+    await bot().onMessageCb(makeMsg("/reload"));
+
+    expect(commandCtx.reload).not.toHaveBeenCalled();
+    expect(replyTexts().some((t) => t.includes("还没完成"))).toBe(true);
   });
 });
 

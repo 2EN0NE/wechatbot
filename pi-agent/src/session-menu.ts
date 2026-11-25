@@ -90,6 +90,25 @@ export function buildAlreadyHere(): string {
   return "已经在当前会话。";
 }
 
+/** `/reload` 已派发：本次连接随后会被旧实例关闭，回执必须在此之前发出。 */
+export function buildReloadStarting(): string {
+  return "正在重载扩展（技能 / 命令 / 主题 / 上下文文件）。微信会短暂离线，随后用本地凭证自动连回，无需扫码。";
+}
+
+/** reload 不能在使用中的 agent 上执行（pi 侧硬限制）。 */
+export function buildReloadBusy(): string {
+  return "pi 正在处理这个轮次，重载需要空闲后再做。发送 stop 中止后再试。";
+}
+
+/** 会话切换或新建还没交接完成时重载，会把待发通知与暂存正文一起丢掉（ADR-0021）。 */
+export function buildReloadSwitchPending(): string {
+  return "会话切换或新建还没完成，等它结束后再 /reload。";
+}
+
+export function buildReloadDispatchFailed(error: string): string {
+  return `重载没能启动：${error}`;
+}
+
 export function buildOptionCancelled(): string {
   return "已取消。";
 }

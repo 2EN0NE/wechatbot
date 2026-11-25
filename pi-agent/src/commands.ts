@@ -2,13 +2,14 @@
  * 微信端命令分类（纯逻辑，无 IO / 无 pi 运行时依赖）。
  *
  * 命令分两类（见 docs/adr/0007-command-passthrough.md）：
- *  - 原生命令：桥重实现的 pi 能力（stop/esc、compact、new、resume、archive、status、help）。
+ *  - 原生命令：桥重实现的 pi 能力（stop/esc、compact、reload、new、resume、archive、status、help）。
  *  - 插件命令：pi 的 skill / prompt / 扩展命令，按名字穿透。
  */
 
 export type NativeCommandId =
   | "stop"
   | "compact"
+  | "reload"
   | "new"
   | "resume"
   | "archive"
@@ -36,6 +37,13 @@ export const NATIVE_COMMANDS: NativeCommand[] = [
     tokens: ["/compact"],
     exempt: true,
     description: "压缩上下文",
+  },
+  {
+    id: "reload",
+    tokens: ["/reload"],
+    // 豁免：手机上改完配置、换了扩展也要能应用；reload 不产生对话、不花上下文。
+    exempt: true,
+    description: "重载扩展 / 技能 / 命令（等同 pi 的 /reload）",
   },
   { id: "new", tokens: ["/new"], exempt: true, description: "开启新会话" },
   {

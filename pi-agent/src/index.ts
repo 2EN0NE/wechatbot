@@ -140,6 +140,10 @@ import {
   buildNewSessionAck,
   buildNewSessionCancelled,
   buildOptionCancelled,
+  buildReloadBusy,
+  buildReloadDispatchFailed,
+  buildReloadStarting,
+  buildReloadSwitchPending,
   buildOutsideRoster,
   buildResumeMenu,
   buildReplaceAbandoned,
@@ -243,7 +247,15 @@ let disarmConfirmGate: (() => void) | undefined;
 // runner.createCommandContext() 调它的 handler（agent-session.js `_tryExecuteExtensionCommand`），
 // 拿到新鲜命令 ctx。请求体带动作类型，新建与切入共用同一条通道（ADR-0018）。
 const INTERNAL_SESSION_COMMAND = "wechat-internal-session";
+// reload() 同样只存在于命令 ctx（事件 ctx 没有）。微信端 /reload 也走一条内部命令通道，
+// 好处是它由 pi 用新鲜命令 ctx 执行，且不在我们的入站工作链上——否则 reload 触发
+// session_shutdown 时等 inbound work 排空会等自己，直接卡死。
+const INTERNAL_RELOAD_COMMAND = "wechat-internal-reload";
+/** 内部命令：对微信用户不可见，也不能当成插件命令穿透或出现在 /help 与面板里。 */
+const INTERNAL_COMMANDS = new Set([INTERNAL_SESSION_COMMAND, INTERNAL_RELOAD_COMMAND]);
 let localTransportOwner: symbol | null = null;
+/** 微信端 /reload 的受理时间戳：内部命令只认「刚受理过」的调用，手敲无效（同 ADR-0014 的通道契约）。 */
+let reloadRequestedAt = 0;
 
 /**
  * 仅供测试：清空跨实例的模块级导航状态。
@@ -254,6 +266,7 @@ export function __resetSessionNavigationStateForTests(): void {
   pendingReplace = null;
   pendingAfterReconnect = null;
   heldMessages.length = 0;
+  reloadRequestedAt = 0;
 }
 
 /**
@@ -484,7 +497,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
     pluginDescriptions = new Map<string, string>();
     for (const c of pi.getCommands()) {
       if (c.name === "wechat" || c.name === "wechat-setting") continue;
-      if (c.name === INTERNAL_SESSION_COMMAND) continue;
+      if (INTERNAL_COMMANDS.has(c.name)) continue;
       if (!(await isPassthroughEligible(c))) continue;
       pluginSources.set(c.name.toLowerCase(), c.source);
       pluginDescriptions.set(c.name.toLowerCase(), c.description ?? "");
@@ -533,7 +546,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
     }
     for (const c of pi.getCommands()) {
       if (c.name === "wechat" || c.name === "wechat-setting") continue;
-      if (c.name === INTERNAL_SESSION_COMMAND) continue;
+      if (INTERNAL_COMMANDS.has(c.name)) continue;
       if (!(await isPassthroughEligible(c))) continue;
       items.push({
         id: c.name.toLowerCase(),
@@ -743,10 +756,10 @@ export default function wechatBridge(pi: ExtensionAPI) {
     };
   }
 
-  function internalCommandReady(): boolean {
+  function internalCommandReady(name: string = INTERNAL_SESSION_COMMAND): boolean {
     return pi
       .getCommands()
-      .some((c) => c.name === INTERNAL_SESSION_COMMAND && c.source === "extension");
+      .some((c) => c.name === name && c.source === "extension");
   }
 
   /** 会话替换前置自检（ADR-0014 D3）：未 armed 就明确拒绝，不让用户干等。 */
@@ -1523,6 +1536,48 @@ export default function wechatBridge(pi: ExtensionAPI) {
           await sendTextReply(msg, "No active turn.");
         }
         return false;
+      }
+      case "reload": {
+        // pi 侧硬限制：agent 在跑时不能 reload。
+        if (!ctx.isIdle()) {
+          await sendTextReply(msg, buildReloadBusy());
+          return false;
+        }
+        // 会话替换（切换 / 新建）的交接是进程内的：reload 会把它和待发通知、暂存正文一起丢掉
+        // （pendingReplace 也会在 session_shutdown 里被清），所以等它结束再重载。
+        const replaceInFlight =
+          pendingAfterReconnect !== null ||
+          (pendingReplace !== null &&
+            Date.now() - pendingReplace.at <= PENDING_REPLACE_TTL_MS);
+        if (replaceInFlight) {
+          await sendTextReply(msg, buildReloadSwitchPending());
+          return false;
+        }
+        if (!internalCommandReady(INTERNAL_RELOAD_COMMAND)) {
+          log.error("internal command unavailable — refusing reload", {
+            command: INTERNAL_RELOAD_COMMAND,
+          });
+          await sendTextReply(msg, buildInternalCommandMissing(INTERNAL_RELOAD_COMMAND));
+          return false;
+        }
+        // 回执必须在 reload 之前送达：一旦开始，本次连接就被旧实例收掉，再发就来不及了。
+        await sendTextReply(msg, buildReloadStarting());
+        // 去重键先落盘：重载后平台若重投这条 /reload，不能再重载一次（ADR-0015）。
+        persistClientIds(clientIdsOf([msg]));
+        reloadRequestedAt = Date.now();
+        log.info("reload requested", { userId: msg.userId, via: INTERNAL_RELOAD_COMMAND });
+        try {
+          pi.sendUserMessage(`/${INTERNAL_RELOAD_COMMAND}`, {
+            expandPromptTemplates: true,
+          });
+        } catch (e) {
+          const error = e instanceof Error ? e.message : String(e);
+          log.error("reload dispatch failed", { error });
+          await sendTextReply(msg, buildReloadDispatchFailed(error));
+          return false;
+        }
+        // 派发已出：本实例随后会被 reload 收掉，调用方不得再用这个 ctx（同 /new 的契约）。
+        return true;
       }
       case "compact": {
         if (!ctx.isIdle()) {
@@ -3074,6 +3129,22 @@ export default function wechatBridge(pi: ExtensionAPI) {
     description: "（内部）微信桥专用会话替换通道，请勿直接调用",
     handler: async (_args, cmdCtx) => {
       await performReplace(cmdCtx);
+    },
+  });
+
+  // 内部命令：微信端 /reload 的唯一执行入口。reload 会重建扩展实例（本实例随即失效），
+  // 所以 handler 里只做一件事：交给 pi 的 reload 流程，之后不再碰任何旧状态。
+  pi.registerCommand(INTERNAL_RELOAD_COMMAND, {
+    description: "（内部）微信桥专用重载通道，请勿直接调用",
+    handler: async (_args, cmdCtx) => {
+      if (Date.now() - reloadRequestedAt > PENDING_REPLACE_TTL_MS) {
+        // 手敲 / 残留调用：不重载，也不假装成功。TUI 补全能看见这个名字，但只该由桥调用。
+        cmdCtx.ui.notify(`${INTERNAL_RELOAD_COMMAND} 仅由微信桥调用，已忽略`, "warning");
+        return;
+      }
+      reloadRequestedAt = 0;
+      log.info("reload dispatched", { via: INTERNAL_RELOAD_COMMAND });
+      await cmdCtx.reload();
     },
   });
 

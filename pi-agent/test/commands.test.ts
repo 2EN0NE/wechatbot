@@ -111,10 +111,21 @@ describe("NATIVE_COMMANDS", () => {
       "compact",
       "help",
       "new",
+      "reload",
       "resume",
       "status",
       "stop",
     ]);
+  });
+
+  it("/reload 是原生命令且豁免：手机上改完配置也要能用", () => {
+    expect(classifyCommand("/reload", SOURCES)).toEqual({
+      kind: "native",
+      id: "reload",
+    });
+    expect(nativeCommandById("reload").exempt).toBe(true);
+    // 不是靠插件穿透把 "/reload" 当文本送给模型。
+    expect(classifyCommand("/reload", SOURCES).kind).not.toBe("plugin");
   });
 
   it("会话管理命令恒可用：名单满时否则无法靠归档腾位（ADR-0018）", () => {

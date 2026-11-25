@@ -26,3 +26,13 @@
 因此 `/resume`、`/archive` 加入豁免集（始终可用、不可关闭），原生命令表由五条变七条。
 这不改变「默认全关」对其它命令（含 `/status`）的语义，也不把会话操作变成对话：二者的输入在
 [ADR-0020](0020-wechat-text-options.md) 里与 pi 历史隔离。
+
+## 事后补充（2026-11-25）：原生命令新增 `reload`
+
+原生命令表由七条变八条：新增 `/reload`，语义与 pi 终端里的 `/reload` 相同（重载扩展、技能、prompt、主题、上下文文件）。理由：手机端改完 `wechatbot.json` 或换了扩展后，原本唯一的应用手段是回到 TUI 敲一次 reload；而重启 pi 才能达到同样效果，代价是把会话和微信连接一起断掉。
+
+实现上它仍守本条的两条前提：**不是把 `/reload` 文本转发给模型**（那会变成对话、烧 token，且大概率什么也不会发生），而是经内部命令 `wechat-internal-reload` 代理到 `ctx.reload()`——`reload()` 与本条提到的 `newSession()` / `switchSession()` 一样只存在于命令 ctx。这条通道还避开一个死锁：reload 会触发 `session_shutdown` 并等待入站工作排空，若从入站 handler 里直接 `await ctx.reload()`，等的就是自己。
+
+`/reload` 加入豁免集（恒可用、不可在 `/wechat-setting` 里关闭）：它是手机上唯一的「应用改动」抓手，且不产生对话、不占上下文。它在 `/help` 的原生命令段里照常列出（豁免不等于隐藏，用户得知道能敲什么）。两条内部命令（`wechat-internal-session` / `wechat-internal-reload`）则**对用户不可见**：既不当插件命令穿透，也不出现在 `/help` 与面板（否则用户会去敲一条只会被忽略或造成误操作的名字）；内部 reload 还只认「30 秒内刚受理过微信 `/reload`」的调用，手敲直接忽略。拒绝条件两个，都来自外部硬约束而非策略：pi 正在跑（`reload` 不能在使用中的 agent 上执行）、会话替换尚未交接完成（reload 会连带丢掉待发通知与暂存正文，见 [ADR-0021](0021-wechat-session-switch-boundary.md)）。回执在派发前发出、去重键也先落盘——重载后平台若重投这条 `/reload`，不得重载第二次。
+
+代价（已知限制）：重载丢掉全部进程内状态——未回完的数字选项、切换等待中暂存的正文、排队中的 turn 都在旧实例里；文本 turn 有 journal 回放兜底，媒体与 skill/prompt turn 只能依赖平台重投。凭证不受影响：`~/.wechatbot/credentials.json` 与名单里的 `enabled` 都留在盘上，reload 后的 `session_start`（`reason: "reload"`）走 [ADR-0019](0019-wechat-workspace-auto-connect.md) 的自动连接，免扫码连回；若服务端要求重新认证，自动连接会就地收手并提示手动 `/wechat`。回归见 [`test/commands.test.ts`](../../test/commands.test.ts) 与 [`test/index.test.ts`](../../test/index.test.ts)「微信端 /reload」三条（空闲派发、pi 忙拒绝、会话交接中拒绝）。

@@ -59,7 +59,7 @@ _Avoid_: 欢迎语, 开场白
 _Avoid_: forward, proxy, relay
 
 **Native command（原生命令）**：
-桥针对 pi 原生能力重实现、可在微信端直接执行的命令：stop/esc、compact、new、status、help。
+桥针对 pi 原生能力重实现、可在微信端直接执行的命令：stop/esc、compact、reload、new、status、help，以及会话导航的 resume / archive（[ADR-0018](docs/adr/0018-wechat-session-navigation.md)）。`/reload` 经内部命令代理到 pi 的 `ctx.reload()`（[ADR-0007](docs/adr/0007-command-passthrough.md) 事后补充），不是把该文本送给模型。
 _Avoid_: builtin command, bridge command
 
 **Exempt command（豁免命令）**：
