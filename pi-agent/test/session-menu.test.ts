@@ -4,6 +4,10 @@ import {
   SWITCH_SEPARATOR,
   buildArchiveConfirm,
   buildDestinationMenu,
+  buildHistoryMenu,
+  buildHistoryNoMatch,
+  buildHistoryRecent,
+  buildHistoryUnavailable,
   buildResumeMenu,
   buildSwitchSeparator,
   formatVisitedAt,
@@ -82,5 +86,57 @@ describe("会话菜单文案（ADR-0018 / 0021）", () => {
     expect(formatVisitedAt(0)).toBe("未知时间");
     expect(formatVisitedAt(Number.NaN)).toBe("未知时间");
     expect(formatVisitedAt(Date.UTC(2026, 0, 2, 3, 4))).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}$/);
+  });
+});
+
+describe("/history 菜单文案（ADR-0022）", () => {
+  const entries = [
+    {
+      number: 1,
+      label: "信用卡额度",
+      lastVisitedAt: Date.UTC(2026, 0, 2, 3, 4),
+      messageCount: 7,
+      current: true,
+      snippet: "…额度怎么调高…",
+    },
+    { number: 2, label: "桥接修复", lastVisitedAt: 0, messageCount: 3, current: false },
+  ];
+
+  it("检索结果：标题带原查询，候选行与 /resume 同一格式，片段另起一行", () => {
+    const lines = buildHistoryMenu("信用卡额度", entries).split("\n");
+    expect(lines[0]).toContain("历史会话检索「信用卡额度」");
+    // 行格式与 /resume 共用 entryLine：编号 · 名字（当前）· 时间 · 条记录。
+    expect(lines[1]).toBe(buildResumeMenu([entries[0]!]).split("\n")[1]);
+    expect(lines[1]).toContain("7 条记录");
+    expect(lines[2]).toBe("   …额度怎么调高…");
+    // 没有片段的条目不多出一行空行。
+    expect(lines[3]).toContain("2. 桥接修复");
+    expect(lines).toHaveLength(4);
+  });
+
+  it("最近视图：没有候选时说明目录没有历史会话，且不复用检索标题", () => {
+    const text = buildHistoryRecent([]);
+    expect(text).toContain("最近的会话");
+    expect(text).toContain("这个目录还没有历史会话");
+    expect(text).not.toContain("历史会话检索");
+  });
+
+  it("没命中与取不到列表是两句不同的话（不许把读失败说成没搜到）", () => {
+    const noMatch = buildHistoryNoMatch("信用卡额度");
+    const unavailable = buildHistoryUnavailable();
+    expect(noMatch).toContain("没搜到和「信用卡额度」");
+    expect(unavailable).toContain("取不到会话列表");
+    expect(unavailable).toContain("不是「没搜到」");
+    // 两句都给出可执行的下一步。
+    expect(noMatch).toContain("/resume");
+    expect(unavailable).toContain("/history");
+  });
+
+  it("分隔提示点名被挤位的会话，没挤位就不多这一行", () => {
+    const withEviction = buildSwitchSeparator("信用卡额度", undefined, "甲");
+    expect(withEviction.split("\n")[2]).toBe("名单已挤掉：甲（pi 原始会话与历史仍在）");
+    expect(buildSwitchSeparator("信用卡额度")).toBe(
+      `${SWITCH_SEPARATOR}\n已切换到：信用卡额度`,
+    );
   });
 });

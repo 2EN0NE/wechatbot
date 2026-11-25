@@ -142,6 +142,60 @@ export function addSession(roster: WorkspaceRoster, session: RosterSession): Add
   return { roster: { ...roster, sessions: [...roster.sessions, session] }, added: true };
 }
 
+/** 检索切入（ADR-0022）的入列结果：满额时挤掉「最久未访问且不是当前会话」的一条。 */
+export interface AdmitSearchedResult {
+  roster: WorkspaceRoster;
+  /** 目标已入列（本来就是名单成员也算）。 */
+  added: boolean;
+  /** 被挤掉的会话路径：调用方要能告诉用户「谁被顶掉了」。 */
+  evictedPath?: string;
+  reason?: "archived";
+}
+
+/**
+ * 检索切入前把目标纳入名单（ADR-0022）。与 addSession 的差别：满额时自动挤位，
+ * 而不是拒绝——否则「搜到了却切不过去」。挤位规则：最久未访问、且不是当前会话；
+ * 已归档的会话不复归（ADR-0018：归档就是不能再从微信选回）。
+ */
+export function admitSearchedSession(
+  roster: WorkspaceRoster,
+  session: RosterSession,
+  currentPath: string | undefined,
+): AdmitSearchedResult {
+  if (roster.archived.includes(session.path)) {
+    return { roster, added: false, reason: "archived" };
+  }
+  const existing = roster.sessions.find((item) => item.path === session.path);
+  if (existing) {
+    return {
+      roster: {
+        ...roster,
+        sessions: roster.sessions.map((item) =>
+          item.path === session.path ? { ...item, ...session } : item,
+        ),
+      },
+      added: true,
+    };
+  }
+  let evictedPath: string | undefined;
+  let sessions = roster.sessions;
+  if (sessions.length >= ROSTER_LIMIT) {
+    // 当前会话永远不挤：否则用户搜一下就把自己脚下这块地板抽了。
+    // 「满额但没有可挤的」在 ROSTER_LIMIT=5 下不可达（当前会话最多占 1 个名额），
+    // 因此不为它写死路；ROSTER_LIMIT 若降到 1 需要重新考虑这里。
+    const victim = [...sessions]
+      .filter((item) => item.path !== currentPath)
+      .sort((a, b) => a.lastVisitedAt - b.lastVisitedAt || a.path.localeCompare(b.path))[0]!;
+    evictedPath = victim.path;
+    sessions = sessions.filter((item) => item.path !== victim.path);
+  }
+  return {
+    roster: { ...roster, sessions: [...sessions, session] },
+    added: true,
+    ...(evictedPath ? { evictedPath } : {}),
+  };
+}
+
 export interface ArchiveResult {
   roster: WorkspaceRoster;
   /** 当前会话本来就不在名单里 → 没有名额可释放，也不进入去向选择。 */

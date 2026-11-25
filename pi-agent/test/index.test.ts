@@ -109,6 +109,7 @@ vi.mock("@wechatbot/wechatbot", async () => {
 });
 
 import wechatBridge, { __resetSessionNavigationStateForTests } from "../src/index.js";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_TIMEOUT_SECONDS } from "../src/settings.js";
 import qrTerminal from "qrcode-terminal";
 
@@ -3436,6 +3437,230 @@ describe("切换边界的额外分支（ADR-0021）", () => {
     expect(lines[2]).toBe("Q: 上次聊到哪了");
     expect(lines[3]).toBe("");
     expect(lines[4]).toBe("FINAL A: 聊到调仓节奏");
+  });
+});
+
+/** /history 用的会话元数据（pi SessionInfo 口径：allMessagesText 只含 user/assistant 文本）。 */
+function sessionInfo(
+  path: string,
+  text: string,
+  over: Partial<{ name: string; messageCount: number; modifiedAt: number }> = {},
+) {
+  const modifiedAt = over.modifiedAt ?? 0;
+  return {
+    path,
+    id: `id-${path}`,
+    cwd: "/proj",
+    ...(over.name ? { name: over.name } : {}),
+    created: new Date(0),
+    modified: new Date(modifiedAt),
+    messageCount: over.messageCount ?? 3,
+    firstMessage: text.split("\n")[0] ?? "",
+    allMessagesText: text,
+  };
+}
+
+describe("/history：自然语言检索历史会话（ADR-0022）", () => {
+  beforeEach(() => {
+    installFakeConfirmGate();
+    vi.mocked(SessionManager.list).mockResolvedValue([] as any);
+  });
+
+  afterEach(() => {
+    // 反向隔离：本组有用例故意让 list() 抛错，别把拒绝状态漏给后面的用例。
+    vi.mocked(SessionManager.list).mockResolvedValue([] as any);
+  });
+
+  const listSessions = (infos: any[]) =>
+    vi.mocked(SessionManager.list).mockResolvedValue(infos as any);
+
+  it("不带参数：按最近活跃列 5 个（不足就全列）", async () => {
+    listSessions([
+      sessionInfo("/s/old.jsonl", "旧会话", { modifiedAt: 100, messageCount: 2 }),
+      sessionInfo("/s/new.jsonl", "新会话", { modifiedAt: 300, messageCount: 7 }),
+    ]);
+    mockFiles({ "wechat-roster.json": rosterFile([{ path: CURRENT, at: 200 }]) });
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/history"));
+
+    const menu = replyTexts().find((t) => t.includes("最近的会话"))!;
+    const lines = menu.split("\n");
+    expect(lines[1].startsWith("1. ")).toBe(true);
+    expect(lines[1]).toContain("新会话");
+    expect(lines[1]).toContain("7 条记录");
+    expect(lines[2]).toContain("旧会话");
+    expect(h.logCalls.some((c) => c.event === "history recent list")).toBe(true);
+  });
+
+  it("带查询：只列命中项、带片段，回数字即切入该会话", async () => {
+    listSessions([
+      sessionInfo("/s/card.jsonl", "聊了信用卡额度怎么调高", { name: "信用卡额度", modifiedAt: 100 }),
+      sessionInfo("/s/bridge.jsonl", "修了桥接日志", { name: "桥接修复", modifiedAt: 300 }),
+    ]);
+    mockFiles({ "wechat-roster.json": rosterFile([{ path: CURRENT, at: 200 }]) });
+    const { pi, commands, commandCtx, flushCommands } = makeFakePi();
+    const { ctx } = navigableCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/history 信用卡额度"));
+    const menu = replyTexts().find((t) => t.includes("历史会话检索"))!;
+    expect(menu).toContain("1. 信用卡额度");
+    expect(menu).not.toContain("桥接修复");
+    // 命中片段另起一行，帮用户判断为什么它被搜出来。
+    expect(menu.split("\n")[2]).toContain("信用卡额度");
+    expect(h.logCalls.some((c) => c.event === "history search")).toBe(true);
+
+    await bot().onMessageCb(makeMsg("1"));
+    await flushCommands();
+    expect(commandCtx.switchSession).toHaveBeenCalledWith("/s/card.jsonl");
+  });
+
+  it("切到名单外会话：交接记账时纳入并挤掉最久未访问的一条，分隔提示点名被挤者", async () => {
+    const target = "/s/target.jsonl";
+    listSessions([
+      sessionInfo(CURRENT, "当前会话正文", { name: "当前", modifiedAt: 500 }),
+      sessionInfo("/s/a.jsonl", "甲会话", { name: "甲", modifiedAt: 10 }),
+      sessionInfo("/s/b.jsonl", "乙会话", { name: "乙", modifiedAt: 20 }),
+      sessionInfo("/s/c.jsonl", "丙会话", { name: "丙", modifiedAt: 30 }),
+      sessionInfo("/s/d.jsonl", "丁会话", { name: "丁", modifiedAt: 40 }),
+      sessionInfo(target, "聊过信用卡额度怎么调高", { name: "信用卡额度", modifiedAt: 60 }),
+    ]);
+    mockFiles({
+      "wechat-roster.json": JSON.stringify({
+        version: 1,
+        workspaces: {
+          "/proj": {
+            enabled: true,
+            initialized: true,
+            sessions: [
+              { path: CURRENT, label: "当前", lastVisitedAt: 500, messageCount: 1 },
+              { path: "/s/a.jsonl", label: "甲", lastVisitedAt: 10, messageCount: 1 },
+              { path: "/s/b.jsonl", label: "乙", lastVisitedAt: 20, messageCount: 1 },
+              { path: "/s/c.jsonl", label: "丙", lastVisitedAt: 30, messageCount: 1 },
+              { path: "/s/d.jsonl", label: "丁", lastVisitedAt: 40, messageCount: 1 },
+            ],
+            archived: [],
+            pendingDestination: false,
+          },
+        },
+      }),
+    });
+    const { pi, handlers, commands, commandCtx, flushCommands } = makeFakePi();
+    const { ctx, setPath } = navigableCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/history 信用卡额度"));
+    await bot().onMessageCb(makeMsg("1")); // 唯一命中项 = 名单外的 target
+    await flushCommands();
+
+    expect(commandCtx.switchSession).toHaveBeenCalledWith(target);
+
+    // 交接：pi 打开目标会话，桥重连后记账（纳入 + 挤位）。
+    setPath(target);
+    await fire(handlers, "session_shutdown", {}, ctx);
+    await fire(handlers, "session_start", {}, ctx);
+
+    const separator = replyTexts().find((t) => t.startsWith("=== 会话已切换 ==="))!;
+    // 被挤掉的是最久未访问的甲；当前会话永不挤。
+    expect(separator).toContain("名单已挤掉：甲");
+
+    const rosterWrites = vi
+      .mocked(writeFile)
+      .mock.calls.filter((c) => String(c[0]).includes("wechat-roster.json"));
+    const persisted = JSON.parse(String(rosterWrites[rosterWrites.length - 1]![1]));
+    const paths = persisted.workspaces["/proj"].sessions.map((s: any) => s.path);
+    expect(paths).toContain(target);
+    expect(paths).not.toContain("/s/a.jsonl");
+    expect(paths).toContain(CURRENT);
+    expect(paths).toHaveLength(5);
+  });
+
+  it("跨工作目录的会话不进候选（pi 的 resume 会切到会话自己的目录）", async () => {
+    listSessions([
+      sessionInfo("/s/here.jsonl", "聊过信用卡额度", { name: "本目录的" }),
+      { ...sessionInfo("/s/elsewhere.jsonl", "聊过信用卡额度", { name: "别处的" }), cwd: "/other/project" },
+    ]);
+    mockFiles({ "wechat-roster.json": rosterFile([{ path: CURRENT, at: 200 }]) });
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/history 信用卡额度"));
+
+    const menu = replyTexts().find((t) => t.includes("历史会话检索"))!;
+    expect(menu).toContain("本目录的");
+    expect(menu).not.toContain("别处的");
+  });
+
+  it("头里没有 cwd 的老会话按同目录处理（不能证明来自别处）", async () => {
+    listSessions([
+      { ...sessionInfo("/s/legacy.jsonl", "聊过信用卡额度", { name: "老会话" }), cwd: "" },
+    ]);
+    mockFiles({ "wechat-roster.json": rosterFile([{ path: CURRENT, at: 200 }]) });
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/history 信用卡额度"));
+
+    expect(replyTexts().some((t) => t.includes("老会话"))).toBe(true);
+  });
+
+  it("一条都没命中：不凑数，也不进入选项阶段", async () => {
+    listSessions([sessionInfo("/s/card.jsonl", "信用卡额度")]);
+    mockFiles({ "wechat-roster.json": rosterFile([{ path: CURRENT, at: 200 }]) });
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/history 完全无关的词"));
+    expect(replyTexts().some((t) => t.includes("没搜到和"))).toBe(true);
+
+    // 选项没建立：接下来的数字按普通对话处理。
+    await bot().onMessageCb(makeMsg("1"));
+    expect(
+      vi.mocked(pi.sendUserMessage).mock.calls.filter((c: any[]) => c[1]?.deliverAs === "followUp"),
+    ).toHaveLength(1);
+  });
+
+  it("已归档的会话不进候选（不绕过 /archive）", async () => {
+    listSessions([sessionInfo("/s/gone.jsonl", "信用卡额度", { name: "已归档的那个" })]);
+    mockFiles({
+      "wechat-roster.json": rosterFile([{ path: CURRENT, at: 200 }], { archived: ["/s/gone.jsonl"] }),
+    });
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/history 信用卡额度"));
+
+    expect(replyTexts().some((t) => t.includes("已归档的那个"))).toBe(false);
+    expect(replyTexts().some((t) => t.includes("没搜到和"))).toBe(true);
+  });
+
+  it("取不到会话列表：明说这次没做成，不说成没搜到", async () => {
+    vi.mocked(SessionManager.list).mockRejectedValue(new Error("EACCES: permission denied"));
+    mockFiles({ "wechat-roster.json": rosterFile([{ path: CURRENT, at: 200 }]) });
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/history 信用卡额度"));
+
+    expect(replyTexts().some((t) => t.includes("取不到会话列表"))).toBe(true);
+    // 关键：不能变成「没搜到」——那会让用户以为旧对话丢了。
+    expect(replyTexts().some((t) => t.includes("没搜到和"))).toBe(false);
+    expect(h.logCalls.some((c) => c.event === "session list unavailable")).toBe(true);
+    expect(h.logCalls.some((c) => c.event === "history menu skipped")).toBe(true);
+
+    // 选项没建立：接下来的数字按普通对话处理。
+    await bot().onMessageCb(makeMsg("1"));
+    expect(
+      vi.mocked(pi.sendUserMessage).mock.calls.filter((c: any[]) => c[1]?.deliverAs === "followUp"),
+    ).toHaveLength(1);
   });
 });
 

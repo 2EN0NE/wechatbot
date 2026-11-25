@@ -61,8 +61,14 @@ export function buildDestinationMenu(entries: ReadonlyArray<SessionMenuEntry>): 
  * 切换分隔提示。带上目标会话最近的一问一答（Q / 空行 / FINAL A），用户才有上下文接着聊；
  * 取不到就只给前两行，不编造内容。
  */
-export function buildSwitchSeparator(label: string, recap?: SessionRecap): string {
+export function buildSwitchSeparator(
+  label: string,
+  recap?: SessionRecap,
+  /** /history 检索切入时被挤位顶掉的会话名（ADR-0022）：要明说，不能悄悄丢。 */
+  evictedLabel?: string,
+): string {
   const lines = [SWITCH_SEPARATOR, `已切换到：${label}`];
+  if (evictedLabel) lines.push(`名单已挤掉：${evictedLabel}（pi 原始会话与历史仍在）`);
   if (recap?.question) lines.push(`Q: ${recap.question}`);
   // 问与答之间空一行：两段都是多行被收成的长句，贴在一起分不清哪段是哪段。
   if (recap?.question && recap?.answer) lines.push("");
@@ -88,6 +94,51 @@ export function buildSeparatorUndelivered(): string {
 
 export function buildAlreadyHere(): string {
   return "已经在当前会话。";
+}
+
+/** `/history` 的候选行：与 /resume 共用 `entryLine` 的格式，有命中片段就另起一行。 */
+function historyLine(entry: HistoryMenuEntry): string[] {
+  const lines = [entryLine(entry)];
+  if (entry.snippet) lines.push(`   ${entry.snippet}`);
+  return lines;
+}
+
+export interface HistoryMenuEntry extends SessionMenuEntry {
+  /** 命中片段（不带上时省略整行）：「为什么它被搜出来」比条数更有用。 */
+  snippet?: string;
+}
+
+/** 检索结果菜单（ADR-0022）。 */
+export function buildHistoryMenu(
+  query: string,
+  entries: ReadonlyArray<HistoryMenuEntry>,
+): string {
+  const lines = [`历史会话检索「${query}」（回数字切入，其它回复按普通对话处理）：`];
+  for (const entry of entries) lines.push(...historyLine(entry));
+  return lines.join("\n");
+}
+
+/** 不带参数的「最近」视图：按会话文件修改时间（最近活跃）排。与 /resume 的 `lastVisitedAt`
+ * 不是同一个口径：这里要盖住「在 TUI 用过、但没走过微信」的会话。
+ */
+export function buildHistoryRecent(entries: ReadonlyArray<HistoryMenuEntry>): string {
+  const lines = ["最近的会话（回数字切入，其它回复按普通对话处理）："];
+  for (const entry of entries) lines.push(...historyLine(entry));
+  if (entries.length === 0) lines.push("（这个目录还没有历史会话）");
+  return lines.join("\n");
+}
+
+/** 一条都没命中：不凑数，直接说清楚下一步能做什么。 */
+export function buildHistoryNoMatch(query: string): string {
+  return `没搜到和「${query}」相关的历史会话。换个说法再试，或发 /resume 看最近会话。`;
+}
+
+/**
+ * 取不到会话列表：必须与「没命中」分开说。把读不到会话目录说成「没搜到」，
+ * 用户会以为旧对话丢了（ADR-0022）。
+ */
+export function buildHistoryUnavailable(): string {
+  return "取不到会话列表，这次检索没做成（不是「没搜到」）。稍后重发 /history，或发 /resume 看可恢复名单。";
 }
 
 /** `/reload` 已派发：本次连接随后会被旧实例关闭，回执必须在此之前发出。 */

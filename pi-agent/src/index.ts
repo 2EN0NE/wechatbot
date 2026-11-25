@@ -117,6 +117,7 @@ import { loadConfigs, saveUser, saveProject } from "./config-store.js";
 import {
   addSession,
   admitCurrent,
+  admitSearchedSession,
   archiveSession,
   isListed,
   markEnabled,
@@ -136,6 +137,10 @@ import {
   buildArchiveNothingToRelease,
   buildDestinationMenu,
   buildHandoffNotCredited,
+  buildHistoryMenu,
+  buildHistoryNoMatch,
+  buildHistoryRecent,
+  buildHistoryUnavailable,
   buildInternalCommandMissing,
   buildNewSessionAck,
   buildNewSessionCancelled,
@@ -160,6 +165,7 @@ import {
   type SessionMenuEntry,
 } from "./session-menu.js";
 import { recapFromSessionLines, type SessionRecap } from "./session-recap.js";
+import { HISTORY_RESULT_LIMIT, rankSessions, tokenizeQuery } from "./session-search.js";
 import { createWechatOptionSet, type WechatOptionSet } from "./wechat-options.js";
 import { InactivityTimer } from "./timeout.js";
 import { buildHelpText, type HelpCommandEntry } from "./help.js";
@@ -219,7 +225,8 @@ function sleep(ms: number): Promise<void> {
 // 新实例 session_start 接管）。这些请求与待发通知跨实例保留（ADR-0018 / 0021）。
 type ReplaceAction =
   | { kind: "new" }
-  | { kind: "switch"; sessionPath: string; label: string };
+  /** `insertIfMissing`：/history 检索切入的专用意图——目标可能不在名单里，交接时纳入（ADR-0022）。 */
+  | { kind: "switch"; sessionPath: string; label: string; insertIfMissing?: boolean };
 
 interface ReplaceRequest {
   action: ReplaceAction;
@@ -232,7 +239,7 @@ let pendingReplace: ReplaceRequest | null = null;
 /** 重连成功后要补发的通知：/new 的回执，或切换分隔提示（ADR-0021 的闸门）。 */
 let pendingAfterReconnect:
   | { kind: "new-ack"; reply: IncomingMessage }
-  | { kind: "switch"; reply: IncomingMessage; label: string }
+  | { kind: "switch"; reply: IncomingMessage; label: string; insertIfMissing?: boolean }
   | null = null;
 
 /** 切换受理后到达的正文：目标会话就绪且分隔提示送达前不派发（ADR-0021）。 */
@@ -293,7 +300,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
   /** 微信文字选项的当前一组编号（ADR-0020）：实例级，重连/替换即失效。 */
   let pendingOptions:
     | {
-        stage: "resume" | "archive-confirm" | "archive-destination";
+        stage: "resume" | "archive-confirm" | "archive-destination" | "history";
         options: WechatOptionSet<OptionAction>;
       }
     | null = null;
@@ -563,7 +570,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
   // ── WeChat session navigation（ADR-0018 / 0019 / 0020 / 0021） ────────
 
   type OptionAction =
-    | { kind: "switch"; path: string; label: string }
+    | { kind: "switch"; path: string; label: string; insertIfMissing?: boolean }
     | { kind: "archive-confirm" }
     | { kind: "new" };
 
@@ -573,6 +580,22 @@ export default function wechatBridge(pi: ExtensionAPI) {
   /** 等空闲的上限（250ms × 120 ≈ 30s）：超出就放弃并告知，不无限轮询。 */
   const REPLACE_IDLE_POLL_LIMIT = 120;
   const SWITCH_NOTICE_ATTEMPTS = 3;
+
+  /**
+   * 会话是否属于当前工作目录（ADR-0022 补充）。
+   *
+   * `SessionManager.list(cwd)` 只按**会话目录**列举，不校验每条会话头里的 cwd——同一个目录里
+   * 可能躺着别的工作目录创建的会话（本仓就有：worktree-security.jsonl）。而 pi 的 resume 会
+   * 在**会话自己的工作目录**里恢复它，切过去等于换掉本进程的 cwd，名单 / 配置 / 自动连接都
+   * 按 cwd 分区的，所以这类会话不能进候选。
+   *
+   * 头里没有 cwd 的属于老会话（pi 口径：空串），无法证明是别处来的 → 视为同目录，不猜。
+   */
+  function sameWorkdir(sessionCwd: string | undefined, cwd: string): boolean {
+    if (!sessionCwd) return true;
+    const norm = (value: string) => value.replace(/\/+$/, "");
+    return norm(sessionCwd) === norm(cwd);
+  }
 
   /** 当前 pi 会话文件路径：名单里的身份。拿不到就不做归属判定（不编造）。 */
   function currentSessionPath(ctx: ExtensionContext): string | undefined {
@@ -591,14 +614,20 @@ export default function wechatBridge(pi: ExtensionAPI) {
     await rosterLoading;
   }
 
-  /** 会话文件的展示名与条数（pi 原生选择器口径），列表与入名单都用它。 */
-  async function sessionInfos(cwd: string): Promise<Map<string, SessionInfo>> {
+  /**
+   * 会话文件的展示名与条数（pi 原生选择器口径），列表与入名单都用它。
+   *
+   * 读不到时返回 `undefined`，**不**退化成空表：`/history` 的候选集全部来自这里，
+   * 空表会让「会话目录读不到」长得跟「没有匹配的会话」一模一样（ADR-0022）。
+   * 只拿它兜底展示名的调用方自己用 `?.` / `?? new Map()` 退化。
+   */
+  async function sessionInfos(cwd: string): Promise<Map<string, SessionInfo> | undefined> {
     try {
       const infos = await SessionManager.list(cwd);
       return new Map(infos.map((info) => [info.path, info]));
     } catch (e) {
       log.warn("session list unavailable", { cwd, error: String(e) });
-      return new Map();
+      return undefined;
     }
   }
 
@@ -617,7 +646,8 @@ export default function wechatBridge(pi: ExtensionAPI) {
     roster: WorkspaceRoster,
     current: string | undefined,
   ): Promise<Array<SessionMenuEntry & { path: string }>> {
-    const infos = await sessionInfos(ctx.cwd);
+    // 列表读不到只影响展示名（labelFor 退到文件名、条数退到 roster 里的值），不阻断列表本身。
+    const infos = (await sessionInfos(ctx.cwd)) ?? new Map<string, SessionInfo>();
     return orderedSessions(roster).map((session, index) => {
       const info = infos.get(session.path);
       return {
@@ -713,10 +743,11 @@ export default function wechatBridge(pi: ExtensionAPI) {
     reply: IncomingMessage,
     label: string,
     recap?: SessionRecap,
+    evictedLabel?: string,
   ): Promise<boolean> {
     for (let attempt = 1; attempt <= SWITCH_NOTICE_ATTEMPTS; attempt++) {
       try {
-        await sendTextReply(reply, buildSwitchSeparator(label, recap));
+        await sendTextReply(reply, buildSwitchSeparator(label, recap, evictedLabel));
         return true;
       } catch (e) {
         log.warn("switch separator not delivered", {
@@ -873,6 +904,115 @@ export default function wechatBridge(pi: ExtensionAPI) {
     }
   }
 
+  /**
+   * `/history` 的候选菜单（ADR-0022）：不带参数给「最近 5 个」，带参数做本地检索。
+   *
+   * 候选可以来自名单之外——切换时由交接记账把目标纳入名单（满额挤掉最久未访问的一条，
+   * 排除当前会话）。已归档的会话不进候选：否则等于绕过 /archive 的语义。
+   */
+  async function sendHistoryMenu(
+    ctx: ExtensionContext,
+    msg: IncomingMessage,
+    query: string | undefined,
+  ): Promise<void> {
+    const current = currentSessionPath(ctx);
+    const roster = rosterStore.workspace(ctx.cwd);
+    const infos = await sessionInfos(ctx.cwd);
+    // 读不到会话列表 ≠ 没有匹配：两者给用户的结论完全不同（ADR-0022），不合并。
+    if (!infos) {
+      log.warn("history menu skipped", { reason: "session list unavailable" });
+      await sendTextReply(msg, buildHistoryUnavailable());
+      return;
+    }
+    const archived = new Set(roster.archived);
+    const all = [...infos.entries()];
+    const kept = all.filter(([path, info]) => !archived.has(path) && sameWorkdir(info.cwd, ctx.cwd));
+    const candidates = kept.map(([path, info]) => ({
+        path,
+        info,
+        label: labelFor(info, path),
+        modifiedAt: info.modified instanceof Date ? info.modified.getTime() : 0,
+        text: info.allMessagesText ?? "",
+      }));
+
+    let picked: Array<{
+      path: string;
+      label: string;
+      lastVisitedAt: number;
+      messageCount: number;
+      snippet?: string;
+    }>;
+    if (query) {
+      const hits = rankSessions(
+        query,
+        candidates.map((c) => ({
+          path: c.path,
+          label: c.label,
+          text: c.text,
+          modifiedAt: c.modifiedAt,
+        })),
+        HISTORY_RESULT_LIMIT,
+      );
+      picked = hits.map((hit) => ({
+        path: hit.candidate.path,
+        label: hit.candidate.label,
+        lastVisitedAt: hit.candidate.modifiedAt,
+        messageCount: infos.get(hit.candidate.path)?.messageCount ?? 0,
+        ...(hit.snippet ? { snippet: hit.snippet } : {}),
+      }));
+      log.info("history search", {
+        preview: textPreviewFor({ text: query, type: "text" }),
+        candidates: candidates.length,
+        archivedSkipped: all.length - all.filter(([path]) => !archived.has(path)).length,
+        cwdSkipped: all.length - kept.length - (all.length - all.filter(([path]) => !archived.has(path)).length),
+        hits: picked.length,
+        terms: tokenizeQuery(query).length,
+      });
+    } else {
+      picked = [...candidates]
+        .sort((a, b) => b.modifiedAt - a.modifiedAt || a.path.localeCompare(b.path))
+        .slice(0, HISTORY_RESULT_LIMIT)
+        .map((c) => ({
+          path: c.path,
+          label: c.label,
+          lastVisitedAt: c.modifiedAt,
+          messageCount: c.info.messageCount,
+        }));
+      log.info("history recent list", {
+        candidates: candidates.length,
+        listed: picked.length,
+      });
+    }
+
+    const entries = picked.map((entry, index) => ({
+      number: index + 1,
+      label: entry.label,
+      lastVisitedAt: entry.lastVisitedAt,
+      messageCount: entry.messageCount,
+      current: entry.path === current,
+      ...(entry.snippet ? { snippet: entry.snippet } : {}),
+    }));
+
+    if (query && entries.length === 0) {
+      await sendTextReply(msg, buildHistoryNoMatch(query));
+      return;
+    }
+
+    await sendTextReply(
+      msg,
+      query ? buildHistoryMenu(query, entries) : buildHistoryRecent(entries),
+    );
+    pendingOptions = {
+      stage: "history",
+      options: createWechatOptionSet<OptionAction>(
+        picked.map((entry, index) => ({
+          number: index + 1,
+          value: { kind: "switch" as const, path: entry.path, label: entry.label, insertIfMissing: true },
+        })),
+      ),
+    };
+  }
+
   /** `/resume` 列表：先送达再认编号（ADR-0020）。首次展示与目标失效后刷新共用同一份。 */
   async function sendResumeMenu(ctx: ExtensionContext, msg: IncomingMessage): Promise<void> {
     const current = currentSessionPath(ctx);
@@ -896,7 +1036,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
     action: OptionAction,
     msg: IncomingMessage,
     ctx: ExtensionContext,
-    stage: "resume" | "archive-confirm" | "archive-destination",
+    stage: "resume" | "archive-confirm" | "archive-destination" | "history",
   ): Promise<void> {
     switch (action.kind) {
       case "switch": {
@@ -904,8 +1044,8 @@ export default function wechatBridge(pi: ExtensionAPI) {
           await sendTextReply(msg, buildAlreadyHere());
           return;
         }
-        // ADR-0020：编号绑定展示时的目标，执行前另行校验目标仍有效。
-        if (!isListed(rosterStore.workspace(ctx.cwd), action.path)) {
+        const roster = rosterStore.workspace(ctx.cwd);
+        if (!action.insertIfMissing && !isListed(roster, action.path)) {
           log.warn("session option target no longer listed", { stage });
           if (stage === "archive-destination") {
             // 必选步骤保留待定状态，只重发选项。
@@ -917,7 +1057,12 @@ export default function wechatBridge(pi: ExtensionAPI) {
           return;
         }
         await requestReplace(
-          { kind: "switch", sessionPath: action.path, label: action.label },
+          {
+            kind: "switch",
+            sessionPath: action.path,
+            label: action.label,
+            ...(action.insertIfMissing ? { insertIfMissing: true } : {}),
+          },
           msg,
         );
         return;
@@ -1467,7 +1612,12 @@ export default function wechatBridge(pi: ExtensionAPI) {
     pendingAfterReconnect =
       action.kind === "new"
         ? { kind: "new-ack", reply: msg }
-        : { kind: "switch", reply: msg, label: action.label };
+        : {
+            kind: "switch",
+            reply: msg,
+            label: action.label,
+            ...(action.insertIfMissing ? { insertIfMissing: true } : {}),
+          };
 
     try {
       const result =
@@ -1514,6 +1664,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
     id: NativeCommandId,
     msg: IncomingMessage,
     ctx: ExtensionContext,
+    args?: string,
   ): Promise<boolean> {
     const cmd = nativeCommandById(id);
     if (!enabledFor(id, cmd.exempt)) {
@@ -1628,6 +1779,10 @@ export default function wechatBridge(pi: ExtensionAPI) {
         await sendResumeMenu(ctx, msg);
         return false;
       }
+      case "history": {
+        await sendHistoryMenu(ctx, msg, args?.trim() || undefined);
+        return false;
+      }
       case "archive": {
         const current = currentSessionPath(ctx);
         const roster = rosterStore.workspace(ctx.cwd);
@@ -1640,11 +1795,12 @@ export default function wechatBridge(pi: ExtensionAPI) {
           await sendTextReply(msg, buildArchiveNothingToRelease());
           return false;
         }
+        // 列表读不到只影响展示名（labelFor 退到文件名），不阻断归档确认。
         const infos = await sessionInfos(ctx.cwd);
         // 先送达再认编号（ADR-0020）：确认提示没发出去，就不该受理 1 / 0。
         await sendTextReply(
           msg,
-          buildArchiveConfirm(labelFor(infos.get(current!), current!)),
+          buildArchiveConfirm(labelFor(infos?.get(current!), current!)),
         );
         pendingOptions = {
           stage: "archive-confirm",
@@ -1891,7 +2047,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
       // /new 派发后会话随时会被替换、旧 ctx 随即 invalidate（pi 1.4 起 dispose →
       // runner.invalidate），而替换完成时机不可观测（sendUserMessage 是发后不管）。
       // 因此由返回值告知「ctx 已不可再用」，直接退出，别再用 stale ctx 刷状态。
-      const handled = await handleNativeCommand(intent.id, msg, ctx);
+      const handled = await handleNativeCommand(intent.id, msg, ctx, intent.args);
       // 命令不进 journal，所以它的报文身份在这里收尾（turn 由 settleTurn 收尾）。
       persistClientIds(clientIdsOf([msg]));
       if (handled) return;
@@ -2838,7 +2994,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
       // 首次启用把当前会话纳入名单；之后不再自动导入其它会话。
       const connectedSession = currentSessionPath(ctx);
       const connectedInfo = connectedSession
-        ? (await sessionInfos(ctx.cwd)).get(connectedSession)
+        ? (await sessionInfos(ctx.cwd))?.get(connectedSession)
         : undefined;
       const admission = rosterStore.update(ctx.cwd, (roster) => {
         // 「已初始化」是独立事实（ADR-0018）：主动 Disconnect 会撤销 enabled，
@@ -3177,14 +3333,15 @@ export default function wechatBridge(pi: ExtensionAPI) {
   async function creditSessionAfterReplace(
     ctx: ExtensionContext,
     kind: "new-ack" | "switch",
-  ): Promise<boolean> {
+    /** /history 检索切入：目标可能不在名单里，纳入名额并在满额时挤掉最久未访问的一条（ADR-0022）。 */
+    insertIfMissing = false,
+  ): Promise<{ credited: boolean; evictedLabel?: string }> {
     const current = currentSessionPath(ctx);
     if (!current) {
       log.warn("session not credited to roster — current session path unavailable", { kind });
-      return false;
+      return { credited: false };
     }
-    const infos = await sessionInfos(ctx.cwd);
-    const info = infos.get(current);
+    const info = (await sessionInfos(ctx.cwd))?.get(current);
     const entry: RosterSession = {
       path: current,
       label: labelFor(info, current),
@@ -3193,6 +3350,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
     };
     let credited = true;
     let reason: string | undefined;
+    let evictedLabel: string | undefined;
     let roster: WorkspaceRoster;
     try {
       roster = await rosterStore.updatePersisted(ctx.cwd, (before) => {
@@ -3202,8 +3360,20 @@ export default function wechatBridge(pi: ExtensionAPI) {
           reason = result.reason;
           return setPendingDestination(result.roster, false);
         }
-        // 切入也要确认目标确实在名单里（ADR-0018 / 0021）：不在名单时 touchSession 原样返回，
-        // 此时不得当作交接完成去发分隔提示。
+        // 切入也要确认目标确实在名单里（ADR-0018 / 0021）。/history 检索切入例外：
+        // 目标可能本来不在名单里，这时把「纳入 + 挤位」放进**同一次**原子写盘——
+        // 写失败即整份名单不变，pi 侧切换不回滚（ADR-0022）。
+        if (insertIfMissing && !isListed(before, current)) {
+          const admitted = admitSearchedSession(before, entry, current);
+          credited = admitted.added;
+          reason = admitted.reason ?? "admitted";
+          if (admitted.evictedPath) {
+            evictedLabel =
+              before.sessions.find((item) => item.path === admitted.evictedPath)?.label ??
+              basename(admitted.evictedPath, ".jsonl");
+          }
+          return setPendingDestination(admitted.roster, false);
+        }
         const touched = touchSession(before, current, entry.lastVisitedAt, entry.messageCount);
         credited = isListed(touched, current);
         if (!credited) reason = "not-listed";
@@ -3211,15 +3381,16 @@ export default function wechatBridge(pi: ExtensionAPI) {
       });
     } catch (e) {
       log.error("session replace credit not persisted", { kind, error: String(e) });
-      return false;
+      return { credited: false };
     }
     log.info("session replace credited", {
       kind,
       credited,
       reason,
       listed: roster.sessions.length,
+      ...(evictedLabel ? { evicted: evictedLabel } : {}),
     });
-    return credited;
+    return { credited, ...(evictedLabel ? { evictedLabel } : {}) };
   }
 
   /** 已启用目录且拿得到凭证时才自动连接（ADR-0019）：缺凭证不主动弹扫码。 */
@@ -3248,7 +3419,12 @@ export default function wechatBridge(pi: ExtensionAPI) {
       // 只针对真重连）：用户就在同一个聊天里，切换分隔提示与回执已经交代了上下文，
       // 再来一份六条说明就是噪声——曾经的表现是 /resume 之后同一段说明连着出现两次。
       welcomedUsers.add(after.reply.userId);
-      const credited = await creditSessionAfterReplace(ctx, after.kind);
+      const credit = await creditSessionAfterReplace(
+        ctx,
+        after.kind,
+        after.kind === "switch" ? after.insertIfMissing === true : false,
+      );
+      const credited = credit.credited;
       if (!connected || !bot) {
         log.warn("session replace notification skipped — bridge not connected", {
           kind: after.kind,
@@ -3272,13 +3448,18 @@ export default function wechatBridge(pi: ExtensionAPI) {
       // 先发分隔提示，送达后才放行等待正文（ADR-0021）。提示带上目标会话最近一问一答，
       // 免得用户在微信里看不到上下文。
       const recap = await readSessionRecap(currentSessionPath(ctx));
-      const delivered = await sendSwitchSeparator(after.reply, after.label, recap);
+      const delivered = await sendSwitchSeparator(
+        after.reply,
+        after.label,
+        recap,
+        credit.evictedLabel,
+      );
       if (!delivered) {
         log.error("switch separator undelivered — held messages kept back");
         // 下一次可回复时先补发分隔提示并说明实际已切换，再请用户重发（ADR-0021）。
         await sendTextReply(
           after.reply,
-          `${buildSwitchSeparator(after.label, recap)}\n\n${buildSeparatorUndelivered()}`,
+          `${buildSwitchSeparator(after.label, recap, credit.evictedLabel)}\n\n${buildSeparatorUndelivered()}`,
         ).catch((e) => log.warn("separator fallback notice failed", { error: String(e) }));
         await dropHeldMessages("separator-undelivered");
         return;

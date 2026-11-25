@@ -13,6 +13,7 @@ export type NativeCommandId =
   | "new"
   | "resume"
   | "archive"
+  | "history"
   | "status"
   | "help";
 
@@ -60,6 +61,13 @@ export const NATIVE_COMMANDS: NativeCommand[] = [
     description: "归档当前会话（从微信名单移除）",
   },
   {
+    id: "history",
+    tokens: ["/history"],
+    // 豁免：与 /resume、/archive 同属会话导航，也是名单满额时的逃生口（ADR-0022）。
+    exempt: true,
+    description: "用一句话搜索历史会话（不给参数就列最近 5 个）",
+  },
+  {
     id: "status",
     tokens: ["/status"],
     exempt: false,
@@ -75,7 +83,8 @@ export function nativeCommandById(id: NativeCommandId): NativeCommand {
 export type PluginSource = "skill" | "prompt" | "extension";
 
 export type CommandIntent =
-  | { kind: "native"; id: NativeCommandId }
+  /** `args` 只有需要自然语言参数的导航空命令（当前是 /history）会带上。 */
+  | { kind: "native"; id: NativeCommandId; args?: string }
   | { kind: "plugin"; name: string; source: PluginSource; raw: string }
   | { kind: "message"; raw: string };
 
@@ -91,6 +100,13 @@ export function classifyCommand(
   const lower = raw.toLowerCase();
   for (const cmd of NATIVE_COMMANDS) {
     if (cmd.tokens.includes(lower)) return { kind: "native", id: cmd.id };
+  }
+  // 带自然语言参数的原生命令：`/history 上周聊的信用卡额度`。只认「命令 + 空格 + 内容」，
+  // 且只有 /history 收参数——其它命令多写一个字就是普通正文，不去猜。
+  if (lower.startsWith("/history ") || lower.startsWith("/history\t")) {
+    const args = raw.slice("/history".length).trim();
+    if (args) return { kind: "native", id: "history", args };
+    return { kind: "native", id: "history" };
   }
   if (lower.startsWith("/")) {
     const space = lower.indexOf(" ");

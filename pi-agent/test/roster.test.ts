@@ -3,6 +3,7 @@ import {
   ROSTER_LIMIT,
   addSession,
   admitCurrent,
+  admitSearchedSession,
   archiveSession,
   emptyRoster,
   newSessionBlocker,
@@ -113,5 +114,48 @@ describe("微信可恢复名单（ADR-0018）", () => {
     // 新文件以显式字段为准：Disconnect 撤销 enabled 不得抹掉已初始化。
     expect(sanitizeRoster({ enabled: false, initialized: true, sessions: [] }).initialized).toBe(true);
     expect(admitCurrent(emptyRoster(), session("/s/a")).initialized).toBe(true);
+  });
+});
+
+describe("检索切入的入列与挤位（ADR-0022）", () => {
+  it("名单未满：直接加进去，不挤任何人", () => {
+    const roster = addSession(emptyRoster(), session("/s/a", 1)).roster;
+    const result = admitSearchedSession(roster, session("/s/new", 99), "/s/a");
+    expect(result.added).toBe(true);
+    expect(result.evictedPath).toBeUndefined();
+    expect(result.roster.sessions.map((s) => s.path)).toEqual(["/s/a", "/s/new"]);
+  });
+
+  it("名单满：挤掉最久未访问的一条，并回报被挤者", () => {
+    const full = filled(); // /s/0 最旧
+    const result = admitSearchedSession(full, session("/s/new", 99), "/s/1");
+    expect(result.added).toBe(true);
+    expect(result.evictedPath).toBe("/s/0");
+    expect(result.roster.sessions.map((s) => s.path)).not.toContain("/s/0");
+    expect(result.roster.sessions.map((s) => s.path)).toContain("/s/new");
+    expect(result.roster.sessions).toHaveLength(ROSTER_LIMIT);
+  });
+
+  it("永不挤掉当前会话：当前恰好最旧时改为挤掉第二旧的", () => {
+    const full = filled();
+    const result = admitSearchedSession(full, session("/s/new", 99), "/s/0");
+    expect(result.evictedPath).toBe("/s/1");
+    expect(result.roster.sessions.map((s) => s.path)).toContain("/s/0");
+  });
+
+  it("已归档的会话不复归（ADR-0018 的归档语义优先）", () => {
+    const archived = { ...emptyRoster(), archived: ["/s/gone"] };
+    const result = admitSearchedSession(archived, session("/s/gone", 99), "/s/x");
+    expect(result.added).toBe(false);
+    expect(result.reason).toBe("archived");
+    expect(result.roster.sessions).toEqual([]);
+  });
+
+  it("本来就在名单里：更新条目且不算挤位", () => {
+    const roster = addSession(emptyRoster(), session("/s/a", 1, 3)).roster;
+    const result = admitSearchedSession(roster, session("/s/a", 5, 9), "/s/a");
+    expect(result.added).toBe(true);
+    expect(result.evictedPath).toBeUndefined();
+    expect(result.roster.sessions[0]).toMatchObject({ path: "/s/a", lastVisitedAt: 5, messageCount: 9 });
   });
 });

@@ -110,6 +110,7 @@ describe("NATIVE_COMMANDS", () => {
       "archive",
       "compact",
       "help",
+      "history",
       "new",
       "reload",
       "resume",
@@ -131,5 +132,24 @@ describe("NATIVE_COMMANDS", () => {
   it("会话管理命令恒可用：名单满时否则无法靠归档腾位（ADR-0018）", () => {
     expect(nativeCommandById("archive").exempt).toBe(true);
     expect(nativeCommandById("resume").exempt).toBe(true);
+  });
+});
+
+describe("/history（ADR-0022）", () => {
+  it("是原生命令且豁免，能带自然语言参数", () => {
+    expect(classifyCommand("/history", SOURCES)).toEqual({ kind: "native", id: "history" });
+    expect(classifyCommand("/history 上周聊的信用卡额度", SOURCES)).toEqual({
+      kind: "native",
+      id: "history",
+      args: "上周聊的信用卡额度",
+    });
+    expect(nativeCommandById("history").exempt).toBe(true);
+  });
+
+  it("只有 /history 收参数：其它命令多写一个字就是普通正文", () => {
+    expect(classifyCommand("/resume 1", SOURCES).kind).toBe("message");
+    expect(classifyCommand("/historyx 内容", SOURCES).kind).toBe("message");
+    // 多余空格或只有空白参数按「不带参数」处理，不退化成正文。
+    expect(classifyCommand("/history   ", SOURCES)).toEqual({ kind: "native", id: "history" });
   });
 });
