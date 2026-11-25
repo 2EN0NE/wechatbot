@@ -9,6 +9,8 @@ const h = vi.hoisted(() => ({
   onStart: null as null | (() => Promise<void> | void),
   /** 用例挂钩：让切换分隔提示发送失败（ADR-0021 的未送达分支）。 */
   failSeparator: false,
+  /** 用例挂钩：只让前 N 次分隔发送失败，用来走到「补发」那一支。 */
+  failSeparatorTimes: 0,
   /** 用例挂钩：登录不能复用凭证，必须扫码（ADR-0019 的自动连接停止点）。 */
   loginNeedsQr: false,
 }));
@@ -35,11 +37,20 @@ vi.mock("node:fs/promises", () => ({
   unlink: vi.fn(async () => {}),
 }));
 
-vi.mock("@wechatbot/wechatbot", () => {
+vi.mock("@wechatbot/wechatbot", async () => {
+  // stripMarkdown 用**真实现**：替身成恒等函数会把「编号被清洗掉」这类回归藏在 mock 里
+  // （/resume 菜单曾经就这么丢过序号，见 test/session-menu.test.ts）。
+  const actual = await vi.importActual<typeof import("@wechatbot/wechatbot")>(
+    "@wechatbot/wechatbot",
+  );
   class FakeWeChatBot {
     reply = vi.fn(async (...args: any[]) => {
-      if (h.failSeparator && String(args[1] ?? "").startsWith("=== 会话已切换 ===")) {
-        throw new Error("send failed");
+      if (String(args[1] ?? "").startsWith("=== 会话已切换 ===")) {
+        if (h.failSeparator) throw new Error("send failed");
+        if (h.failSeparatorTimes > 0) {
+          h.failSeparatorTimes -= 1;
+          throw new Error("send failed");
+        }
       }
     });
     sendTyping = vi.fn(async () => {});
@@ -93,11 +104,12 @@ vi.mock("@wechatbot/wechatbot", () => {
         };
       },
     }),
-    stripMarkdown: (s: string) => s,
+    stripMarkdown: actual.stripMarkdown,
   };
 });
 
 import wechatBridge, { __resetSessionNavigationStateForTests } from "../src/index.js";
+import { DEFAULT_TIMEOUT_SECONDS } from "../src/settings.js";
 import qrTerminal from "qrcode-terminal";
 
 // ── 假 pi / ctx ────────────────────────────────────────────────────────
@@ -257,6 +269,7 @@ beforeEach(() => {
   h.logCalls.length = 0;
   h.onStart = null;
   h.failSeparator = false;
+  h.failSeparatorTimes = 0;
   h.loginNeedsQr = false;
   vi.mocked(qrTerminal.generate).mockClear();
   vi.mocked(writeFile).mockReset();
@@ -717,6 +730,9 @@ describe("命令门禁", () => {
   });
 });
 
+/** 不活跃超时阈值（毫秒）：跟 settings 的默认值走，阈值改动不会让用例假通过。 */
+const TIMEOUT_MS = DEFAULT_TIMEOUT_SECONDS * 1000;
+
 describe("不活跃超时接线", () => {
   it("超过阈值通知一次，重复推进不再通知", async () => {
     vi.useFakeTimers();
@@ -728,12 +744,15 @@ describe("不活跃超时接线", () => {
     await onMsg(makeMsg("hello"));
     await fire(handlers, "agent_start", {}, ctx);
 
-    await vi.advanceTimersByTimeAsync(180_000);
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS);
     // 第 1 次 reply 是首条消息的欢迎语，第 2 次才是超时通知
     expect(bot().reply).toHaveBeenCalledTimes(2);
     expect(bot().reply.mock.calls[1][1]).toContain("无进展");
+    // 阈值是 60 秒：提示里写的就是当前生效值，而不是写死的老文案。
+    expect(bot().reply.mock.calls[1][1]).toContain(`${DEFAULT_TIMEOUT_SECONDS} 秒`);
+    expect(bot().reply.mock.calls[1][1]).toContain("不回复即继续等待");
 
-    await vi.advanceTimersByTimeAsync(180_000);
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS);
     expect(bot().reply).toHaveBeenCalledTimes(2);
   });
 
@@ -747,7 +766,8 @@ describe("不活跃超时接线", () => {
     await onMsg(makeMsg("hello"));
     await fire(handlers, "agent_start", {}, ctx);
 
-    await vi.advanceTimersByTimeAsync(100_000);
+    const half = TIMEOUT_MS / 2;
+    await vi.advanceTimersByTimeAsync(half);
     await fire(
       handlers,
       "message_update",
@@ -759,10 +779,10 @@ describe("不活跃超时接线", () => {
       },
       ctx,
     );
-    await vi.advanceTimersByTimeAsync(100_000); // 距 touch 仅 100s
+    await vi.advanceTimersByTimeAsync(half); // 距 touch 仅半个阈值
     expect(bot().reply).toHaveBeenCalledTimes(1); // 仅欢迎语，无超时通知
 
-    await vi.advanceTimersByTimeAsync(80_000); // 距 touch 满 180s
+    await vi.advanceTimersByTimeAsync(half); // 距 touch 满阈值
     expect(bot().reply).toHaveBeenCalledTimes(2);
   });
 });
@@ -855,15 +875,15 @@ describe("agent_start 替代计时器不误报（审查 P1）", () => {
     const onMsg = bot().onMessageCb;
 
     await onMsg(makeMsg("hello"));
-    await fire(handlers, "agent_start", {}, ctx); // timer1（180s）
-    await vi.advanceTimersByTimeAsync(170_000);
+    await fire(handlers, "agent_start", {}, ctx); // timer1（阈值）
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS - 10_000);
 
     // auto-retry：再次 agent_start，应先 disarm timer1 再 arm timer2
     await fire(handlers, "agent_start", {}, ctx);
-    await vi.advanceTimersByTimeAsync(10_000); // t=180：若未 disarm，timer1 会在此误报
+    await vi.advanceTimersByTimeAsync(10_000); // 满阈值：若未 disarm，timer1 会在此误报
     expect(bot().reply).toHaveBeenCalledTimes(1); // 仅欢迎语，timer1 未误报
 
-    await vi.advanceTimersByTimeAsync(170_000); // t=350：timer2 到期
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS - 10_000); // timer2 到期
     expect(bot().reply).toHaveBeenCalledTimes(2);
     expect(bot().reply.mock.calls[1][1]).toContain("无进展");
   });
@@ -1003,6 +1023,29 @@ describe("桥指标与 journal 可见性（ADR-0013）", () => {
     const settled = h.logCalls.find((c) => c.event === "journal settled");
     expect(settled).toBeTruthy();
     expect(typeof settled!.data.turnId).toBe("string");
+  });
+
+  it("模型正文照旧清洗 markdown，桥自写的菜单/回执不清洗（保住选项编号）", async () => {
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    // 模型正文：`**粗体**` 去掉标记，有序列表编号按 SDK 规则保留不清洗——但不清洗的是桥侧
+    // 自写文本，两者不能调换（把菜单交给 stripMarkdown 就会丢掉 `1. ` 序号）。
+    await bot().onMessageCb(makeMsg("请粗体回答"));
+    await fire(
+      handlers,
+      "agent_end",
+      {
+        messages: [
+          { role: "assistant", content: [{ type: "text", text: "**重点**：先看仓位" }] },
+        ],
+      },
+      ctx,
+    );
+    await fire(handlers, "agent_settled", {}, ctx);
+
+    expect(replyTexts()).toContain("重点：先看仓位");
   });
 
   it("/status 追加桥侧计数行，只列非零项", async () => {
@@ -2844,7 +2887,9 @@ describe("/resume 与真实切入（ADR-0018 / 0020 / 0021）", () => {
 
     const menu = replyTexts().find((t) => t.includes("可恢复的会话"))!;
     const lines = menu.split("\n");
-    expect(lines[1]).toContain("1. other"); // 最近访问更近（无会话名时用文件名）
+    // 序号真的送到了微信：mock 的 stripMarkdown 是真实现，桥再交给它清洗就会丢编号。
+    expect(lines[1].startsWith("1. ")).toBe(true);
+    expect(lines[1]).toContain("other"); // 最近访问更近（无会话名时用文件名）
     expect(lines[1]).toContain("9 条记录");
     expect(lines[2]).toContain("2. current（当前）");
     expect(menu).not.toContain("轮对话");
@@ -2877,6 +2922,84 @@ describe("/resume 与真实切入（ADR-0018 / 0020 / 0021）", () => {
 
     const separator = replyTexts().find((t) => t.startsWith("=== 会话已切换 ==="))!;
     expect(separator).toContain("other");
+  });
+
+  it("分隔提示带上目标会话最近一问一答（Q / FINAL A）", async () => {
+    const targetSession = [
+      JSON.stringify({ type: "session", version: 3, id: "other" }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              // 现场真实形态：桥前缀 + 时间行 + 用户正文 + org 扩展追加的简报块。
+              text:
+                "[wechat] [2026-11-25 17:58:02 +08:00] 美股现在适合加仓吗\n\n" +
+                "[org] wechat-team · 我：负责人 wechatbot\n在岗（2/3）：wechatbot 空闲（我）",
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "text", text: "**先看估值**与仓位，再加" }] },
+      }),
+    ].join("\n");
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: 200 },
+        { path: OTHER, at: 300 },
+      ]),
+      "other.jsonl": targetSession,
+    });
+    const { pi, handlers, commands, flushCommands } = makeFakePi();
+    const { ctx, setPath } = navigableCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/resume"));
+    await bot().onMessageCb(makeMsg("1"));
+    await flushCommands();
+
+    setPath(OTHER);
+    await fire(handlers, "session_shutdown", {}, ctx);
+    await fire(handlers, "session_start", {}, ctx);
+
+    const separator = replyTexts().find((t) => t.startsWith("=== 会话已切换 ==="))!;
+    const lines = separator.split("\n");
+    expect(lines[0]).toBe("=== 会话已切换 ===");
+    expect(lines[1]).toContain("other");
+    // 桥注入的前缀与插件追加的简报块都不带给用户看。
+    expect(lines[2]).toBe("Q: 美股现在适合加仓吗");
+    // 问与答之间空一行。
+    expect(lines[3]).toBe("");
+    // 回执是模型写的：与正文一样过 stripMarkdown，`**` 不露给用户。
+    expect(lines[4]).toBe("FINAL A: 先看估值与仓位，再加");
+  });
+
+  it("目标会话没有可读历史：分隔提示照发，不编造回执", async () => {
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: 200 },
+        { path: OTHER, at: 300 },
+      ]),
+    });
+    const { pi, handlers, commands, flushCommands } = makeFakePi();
+    const { ctx, setPath } = navigableCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/resume"));
+    await bot().onMessageCb(makeMsg("1"));
+    await flushCommands();
+
+    setPath(OTHER);
+    await fire(handlers, "session_shutdown", {}, ctx);
+    await fire(handlers, "session_start", {}, ctx);
+
+    const separator = replyTexts().find((t) => t.startsWith("=== 会话已切换 ==="))!;
+    expect(separator.split("\n").some((l) => l.startsWith("Q:"))).toBe(false);
+    expect(separator.split("\n").some((l) => l.startsWith("FINAL A:"))).toBe(false);
   });
 
   it("选中当前会话只回执，不触发切换", async () => {
@@ -3262,6 +3385,97 @@ describe("切换边界的额外分支（ADR-0021）", () => {
     ).toHaveLength(0);
     expect(h.logCalls.some((c) => c.event === "switch separator not delivered")).toBe(true);
     expect(h.logCalls.some((c) => c.event === "held messages dropped")).toBe(true);
+  });
+
+  it("分隔提示重试耗尽后的补发通知也带 Q / FINAL A 回执", async () => {
+    const targetSession = [
+      JSON.stringify({ type: "session", version: 3, id: "other" }),
+      JSON.stringify({
+        type: "message",
+        message: { role: "user", content: [{ type: "text", text: "[wechat] 上次聊到哪了" }] },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: { role: "assistant", content: [{ type: "text", text: "聊到调仓节奏" }] },
+      }),
+    ].join("\n");
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: 200 },
+        { path: OTHER, at: 300 },
+      ]),
+      "credentials.json": JSON.stringify({ userId: "user1", token: "t" }),
+      "other.jsonl": targetSession,
+    });
+    const { pi, handlers, commands, flushCommands } = makeFakePi();
+    const { ctx, setPath } = navigableCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/resume"));
+    await bot().onMessageCb(makeMsg("1"));
+    await bot().onMessageCb(makeMsg("等待中的话"));
+    await flushCommands();
+
+    setPath(OTHER);
+    await fire(handlers, "session_shutdown", {}, ctx);
+    // 分隔提示的 3 次尝试全部失败 → 走补发分支；补发那条要能发出去。
+    const SWITCH_NOTICE_ATTEMPTS = 3;
+    h.failSeparatorTimes = SWITCH_NOTICE_ATTEMPTS;
+    vi.useFakeTimers();
+    const starting = fire(handlers, "session_start", {}, ctx);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await starting;
+    vi.useRealTimers();
+
+    const fallback = replyTexts().find((t) => t.includes("切换提示没能送达"))!;
+    expect(fallback).toBeTruthy();
+    // 补发同样带上下文回执：用户重发之前至少看得到上次聊到哪。
+    const lines = fallback.split("\n");
+    expect(lines[0]).toBe("=== 会话已切换 ===");
+    expect(lines[2]).toBe("Q: 上次聊到哪了");
+    expect(lines[3]).toBe("");
+    expect(lines[4]).toBe("FINAL A: 聊到调仓节奏");
+  });
+});
+
+describe("欢迎说明只在真重连时回发（ADR-0009 / ADR-0021）", () => {
+  beforeEach(() => installFakeConfirmGate());
+  const isHelpText = (t: string) => t.includes("说明：") && t.includes("不活跃超时");
+
+  it("切换交接引起的重连不重发说明，普通重连仍然重发", async () => {
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: 200 },
+        { path: OTHER, at: 300 },
+      ]),
+      "credentials.json": JSON.stringify({ userId: "user1", token: "t" }),
+    });
+    const { pi, handlers, commands, flushCommands } = makeFakePi();
+    const { ctx, setPath } = navigableCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/resume"));
+    await bot().onMessageCb(makeMsg("1"));
+    await flushCommands();
+
+    // 切换交接：重连由 /resume 引起，用户就在同一个聊天里 —— 不再发第二份说明。
+    setPath(OTHER);
+    await fire(handlers, "session_shutdown", {}, ctx);
+    await fire(handlers, "session_start", {}, ctx);
+    const afterSwitch = replyTexts().length;
+    await bot().onMessageCb(makeMsg("切换后第一句"));
+    expect(replyTexts().slice(afterSwitch).some(isHelpText)).toBe(false);
+    // 正文照常派发（不是把整条消息吞了）。
+    expect(
+      vi.mocked(pi.sendUserMessage).mock.calls.filter((c: any[]) => c[1]?.deliverAs === "followUp"),
+    ).toHaveLength(1);
+
+    // 普通重连（没有切换交接）：首条消息仍然回发说明。
+    await fire(handlers, "session_shutdown", {}, ctx);
+    await fire(handlers, "session_start", {}, ctx);
+    const afterReconnect = replyTexts().length;
+    await bot().onMessageCb(makeMsg("重连后第一句"));
+    expect(replyTexts().slice(afterReconnect).some(isHelpText)).toBe(true);
   });
 });
 

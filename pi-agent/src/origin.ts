@@ -60,7 +60,7 @@ export const bridgeNotices = {
     inactivityTimeout(seconds: number, progress: string | null): string {
         const tail = progress ? `\n\n最新进度：\n${progress}` : "\n\n（尚未产生输出）";
         return withBridgeNoticePrefix(
-            `pi 处理超过 ${seconds} 秒无进展，仍在处理中。${tail}\n\n如需中止，发送 stop（或 esc）。`,
+            `pi 处理超过 ${seconds} 秒无进展（长任务仍在跑属正常）。${tail}\n\n如需中止，发送 stop（或 esc）；不回复即继续等待。`,
         );
     },
 

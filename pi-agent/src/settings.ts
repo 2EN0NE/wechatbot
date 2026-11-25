@@ -6,7 +6,13 @@
  * 见 docs/adr/0007-command-passthrough.md。
  */
 
-export const DEFAULT_TIMEOUT_SECONDS = 180;
+/**
+ * 默认不活跃超时（秒）。
+ *
+ * 微信是异步对话：3 分钟静默对手机用户太长，卡住的观感差。改成 60 秒——提示本身不中止、
+ * 每轮至多一条、回复无需理会（ADR-0006 事后补充），误报代价低。
+ */
+export const DEFAULT_TIMEOUT_SECONDS = 60;
 
 export type Switch = "on" | "off";
 export type ProjectSwitch = "inherit" | Switch;

@@ -41,6 +41,10 @@ _Avoid_: wall-clock timeout, deadline, watchdog
 **微信会话操作**：
 用户在微信中用命令、数字回复完成的会话管理交互。操作输入、选项提示和切换分隔通知不属于 pi 对话历史，也不是 Turn。
 
+**切换分隔通知（Switch separator）**：
+切入成功后微信单独收到的一条提示：首行 `=== 会话已切换 ===`，第二行 `已切换到：<会话名>`，随后是目标会话最近一问一答（`Q: …` / `FINAL A: …`）。回执只供用户接着聊，不进 pi 对话历史；取不到历史时只发前两行。
+_Avoid_: 欢迎语, 开场白
+
 **微信文字选项**：
 桥在微信发出的一组选项及其当前可接受的纯数字编号。普通选择遇到未命中编号的输入时结束选择，输入回到正常路由；必选步骤遇到未命中编号的输入时重发选项。命中编号但目标失效仍是会话操作，不产生 Turn。
 
@@ -67,7 +71,7 @@ _Avoid_: always-on, protected command
 _Avoid_: option, preference, config item
 
 **Welcome message（欢迎语）**：
-每次（重）连接后，授权发送者首条入站消息触发的一次性 `/help` 回发；同一连接期内该用户至多收到一次。用于规避「无 context_token 无法主动推送」的平台限制。
+每次（重）连接后，授权发送者首条入站消息触发的一次性 `/help` 回发；同一连接期内该用户至多收到一次。用于规避「无 context_token 无法主动推送」的平台限制。由会话替换交接（`/resume`、`/archive` 去向、`/new`）引起的重连不算「重连」，不补发（[ADR-0009](docs/adr/0009-help-user-facing.md) 事后补充）。
 _Avoid_: greeting, onboarding message
 
 **Sender allowlist（发送者白名单）**：

@@ -5,6 +5,8 @@
  * 选项编号与动作的绑定由调用方建立：这里只负责把「这次展示的目标」写成稳定文本。
  */
 
+import type { SessionRecap } from "./session-recap.js";
+
 /** 切换成功的分隔提示首行（ADR-0021）：正式正文从它下面开始。 */
 export const SWITCH_SEPARATOR = "=== 会话已切换 ===";
 
@@ -55,8 +57,17 @@ export function buildDestinationMenu(entries: ReadonlyArray<SessionMenuEntry>): 
   return lines.join("\n");
 }
 
-export function buildSwitchSeparator(label: string): string {
-  return `${SWITCH_SEPARATOR}\n已切换到：${label}`;
+/**
+ * 切换分隔提示。带上目标会话最近的一问一答（Q / 空行 / FINAL A），用户才有上下文接着聊；
+ * 取不到就只给前两行，不编造内容。
+ */
+export function buildSwitchSeparator(label: string, recap?: SessionRecap): string {
+  const lines = [SWITCH_SEPARATOR, `已切换到：${label}`];
+  if (recap?.question) lines.push(`Q: ${recap.question}`);
+  // 问与答之间空一行：两段都是多行被收成的长句，贴在一起分不清哪段是哪段。
+  if (recap?.question && recap?.answer) lines.push("");
+  if (recap?.answer) lines.push(`FINAL A: ${recap.answer}`);
+  return lines.join("\n");
 }
 
 export function buildSwitchWaiting(): string {

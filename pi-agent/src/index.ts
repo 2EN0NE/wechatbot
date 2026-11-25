@@ -155,6 +155,7 @@ import {
   buildTargetExpired,
   type SessionMenuEntry,
 } from "./session-menu.js";
+import { recapFromSessionLines, type SessionRecap } from "./session-recap.js";
 import { createWechatOptionSet, type WechatOptionSet } from "./wechat-options.js";
 import { InactivityTimer } from "./timeout.js";
 import { buildHelpText, type HelpCommandEntry } from "./help.js";
@@ -617,6 +618,41 @@ export default function wechatBridge(pi: ExtensionAPI) {
     });
   }
 
+  /**
+   * 目标会话最近一问一答（只读会话文件）。拿不到或都不存在时返回 undefined——不编造。
+   *
+   * 读整份文件是为了一次拿到尾部消息（会话文件可达数十 MB，但要找的总在最后几行；
+   * 只解码、只 parse 从尾部往前的若干行，见 recapFromSessionLines）。
+   */
+  async function readSessionRecap(
+    sessionPath: string | undefined,
+  ): Promise<SessionRecap | undefined> {
+    if (!sessionPath) return undefined;
+    try {
+      const raw = await readFile(sessionPath, "utf-8");
+      const found = recapFromSessionLines(raw.split("\n"));
+      if (!found) {
+        log.info("switch recap read", { session: basename(sessionPath), question: 0, answer: 0 });
+        return undefined;
+      }
+      // 回执内容是模型写的，和正文一样要清洗 markdown：微信不渲染，`**重点**` 会原样露出来。
+      const recap: SessionRecap = {
+        question: stripMarkdown(found.question),
+        answer: stripMarkdown(found.answer),
+      };
+      log.info("switch recap read", {
+        session: basename(sessionPath),
+        question: recap.question.length,
+        answer: recap.answer.length,
+      });
+      return recap;
+    } catch (e) {
+      // 会话文件读不到（新建还没有文件 / 权限）不该阻断切换：分隔提示照发。
+      log.debug("switch recap unavailable", { error: String(e) });
+      return undefined;
+    }
+  }
+
   /** 切换受理后的等待提示：超过 2 秒才发、每轮至多一次（ADR-0021）。 */
   function startSwitchWaitNotice(msg: IncomingMessage): void {
     if (switchWaitTimer) clearTimeout(switchWaitTimer);
@@ -660,10 +696,14 @@ export default function wechatBridge(pi: ExtensionAPI) {
   }
 
   /** 分隔提示最多试三次：未送达就不放行等待中的正文（ADR-0021）。 */
-  async function sendSwitchSeparator(reply: IncomingMessage, label: string): Promise<boolean> {
+  async function sendSwitchSeparator(
+    reply: IncomingMessage,
+    label: string,
+    recap?: SessionRecap,
+  ): Promise<boolean> {
     for (let attempt = 1; attempt <= SWITCH_NOTICE_ATTEMPTS; attempt++) {
       try {
-        await sendTextReply(reply, buildSwitchSeparator(label));
+        await sendTextReply(reply, buildSwitchSeparator(label, recap));
         return true;
       } catch (e) {
         log.warn("switch separator not delivered", {
@@ -1032,6 +1072,17 @@ export default function wechatBridge(pi: ExtensionAPI) {
   // ── Reply helpers ────────────────────────────────────────────────────
 
   async function sendTextReply(
+    reply: IncomingMessage,
+    text: string,
+  ): Promise<void> {
+    if (!bot) return;
+    // 桥自写的纯文本（菜单、回执）**不清洗**：stripMarkdown 会把 `1. 选项` 的编号吃掉
+    // （SDK 的 ordered-list 规则），菜单就失去可回复的序号。模型正文走 sendAssistantText。
+    await bot.reply(reply, text);
+  }
+
+  /** 模型正文：微信不渲染 markdown，发送前清洗标记（与 SDK 的 stripMarkdown 一致）。 */
+  async function sendAssistantText(
     reply: IncomingMessage,
     text: string,
   ): Promise<void> {
@@ -2355,10 +2406,10 @@ export default function wechatBridge(pi: ExtensionAPI) {
           await bot.stopTyping(turn.reply.userId);
           break;
         case "error":
-          await sendTextReply(turn.reply, action.text);
+          await sendAssistantText(turn.reply, action.text);
           break;
         case "reply":
-          await sendTextReply(turn.reply, action.text);
+          await sendAssistantText(turn.reply, action.text);
           await sendAttachments(turn);
           break;
         case "silent":
@@ -3122,6 +3173,10 @@ export default function wechatBridge(pi: ExtensionAPI) {
       clearSwitchWaitNotice();
       // 新会话已就绪：用存储的凭证免扫码重登，恢复桥接。
       await startWechat(undefined, ctx);
+      // 切换交接引起的重连**不重发**欢迎说明（ADR-0009 的「每次（重）连接后首条消息回发 /help」
+      // 只针对真重连）：用户就在同一个聊天里，切换分隔提示与回执已经交代了上下文，
+      // 再来一份六条说明就是噪声——曾经的表现是 /resume 之后同一段说明连着出现两次。
+      welcomedUsers.add(after.reply.userId);
       const credited = await creditSessionAfterReplace(ctx, after.kind);
       if (!connected || !bot) {
         log.warn("session replace notification skipped — bridge not connected", {
@@ -3143,14 +3198,16 @@ export default function wechatBridge(pi: ExtensionAPI) {
         await sendTextReply(after.reply, buildNewSessionAck());
         return;
       }
-      // 先发分隔提示，送达后才放行等待正文（ADR-0021）。
-      const delivered = await sendSwitchSeparator(after.reply, after.label);
+      // 先发分隔提示，送达后才放行等待正文（ADR-0021）。提示带上目标会话最近一问一答，
+      // 免得用户在微信里看不到上下文。
+      const recap = await readSessionRecap(currentSessionPath(ctx));
+      const delivered = await sendSwitchSeparator(after.reply, after.label, recap);
       if (!delivered) {
         log.error("switch separator undelivered — held messages kept back");
         // 下一次可回复时先补发分隔提示并说明实际已切换，再请用户重发（ADR-0021）。
         await sendTextReply(
           after.reply,
-          `${buildSwitchSeparator(after.label)}\n\n${buildSeparatorUndelivered()}`,
+          `${buildSwitchSeparator(after.label, recap)}\n\n${buildSeparatorUndelivered()}`,
         ).catch((e) => log.warn("separator fallback notice failed", { error: String(e) }));
         await dropHeldMessages("separator-undelivered");
         return;

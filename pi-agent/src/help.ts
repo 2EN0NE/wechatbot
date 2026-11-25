@@ -33,7 +33,7 @@ export function buildHelpText(opts: HelpTextOptions): string {
  const lines: string[] = ["说明："];
  USER_NOTES.forEach((note, i) => lines.push(`${i + 1}. ${note}`));
  lines.push(
-  `6. 不活跃超时：当前 ${opts.timeoutSeconds} 秒无进展会发一次提醒并附最新进度快照；卡住可发送 stop（或 esc）中止`,
+  `6. 不活跃超时：当前 ${opts.timeoutSeconds} 秒无进展会发一次提醒（附最新进度），不中止处理；卡住可发送 stop（或 esc）中止`,
  );
  lines.push("");
  lines.push("微信端命令：");

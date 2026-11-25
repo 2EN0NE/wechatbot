@@ -86,11 +86,11 @@ cp -r . ~/.pi/agent/extensions/wechat/
 
 `stop`/`esc`、`compact`、`new`、`resume`、`archive` 恒可用、不可关闭（名单满额时只能靠归档腾位，关掉会让 `/new` 彻底不可用）；`/help` 默认开（发现入口），其余命令默认关闭。在 pi 终端执行 `/wechat-setting` 打开面板，按「项目级 / 用户级」作用域 + 「原生 / 透传 / 设置」分区逐个配置；按 `/` 可逐字符筛选当前分区快速定位。
 
-每次（重）连接后，某微信用户发来**第一条消息**时会先收到一份 `/help` 欢迎语（同一连接期内每用户一次）；连接时 pi 终端也会显示一份。
+每次（重）连接后，某微信用户发来**第一条消息**时会先收到一份 `/help` 欢迎语（同一连接期内每用户一次）；连接时 pi 终端也会显示一份。由会话替换交接（`/resume`、`/archive` 去向、`/new`）引起的重连不补发——分隔提示与切换回执已经交代了上下文。
 
 ### 不活跃超时
 
-pi 处理一个轮次时若超过阈值（默认 180 秒，可在 `/wechat-setting` 配置）无任何进展（无消息/工具更新），桥会向微信发送一次提示，附上最新流式回复文本，并提示可发送 `stop` 中止；不自动中止。每轮至多提示一次。
+pi 处理一个轮次时若超过阈值（默认 60 秒，可在 `/wechat-setting` 配置）无任何进展（无消息/工具更新），桥会向微信发送一次提示，附上最新流式回复文本，说明「长任务仍在跑属正常、不回复即继续等待」，并提示可发送 `stop` 中止；不自动中止。每轮至多提示一次。
 
 ### 会话导航（`/resume`、`/archive`）
 
@@ -103,8 +103,13 @@ pi 处理一个轮次时若超过阈值（默认 180 秒，可在 `/wechat-setti
 - `/archive` → `0` 取消 / `1` 确认，确认后当前会话退出名单（pi 原始会话和历史仍在），
   接着**必须**选去向：剩余会话占 1–4，`5` 固定新建。这一步的选项外输入会重发选项，不产生对话。
 - 名单满 5 个时 `/new` 被拒：当前在名单内 → 先 `/archive`；当前在名单外 → 先 `/resume` 切入名单内会话再归档。
-- 切入成功后微信先收到 `=== 会话已切换 ===`，正文从它下面开始；切换期间（含 pi 忙时等待）发来的消息
-  会暂存到切换完成后再派发，超过 2 秒只提示一次「正在处理，空闲后自动切换」。
+- 切入成功后微信先收到 `=== 会话已切换 ===` / `已切换到：<会话名>`，空一行后是目标会话**最近一问一答**
+  （`Q: …`、空行、`FINAL A: …`，各自单行截断：问题 120 字、回答 400 字），正文从回执下面开始；
+  回执里的 `Q` 只保留你当时自己打的那段——桥注入的 `[wechat]` 前缀、时间行，以及 org 这类扩展
+  追加在消息尾部的 `[tag]` 块（如 `[org]` 简报）都会被剔掉；目标会话读不到历史时只发前两行，不编造回执。
+  切换期间（含 pi 忙时等待）发来的消息会暂存到切换完成后再派发，超过 2 秒只提示一次「正在处理，空闲后自动切换」。
+- 桥自写的选项与回执**不做 markdown 清洗**（清洗会把 `1. 选项` 的序号当成 markdown 有序列表删掉，
+  菜单就丢了可回复的编号）；只有模型正文在发送前过 `stripMarkdown`。
 - 微信里的命令、数字选项、选项提示与分隔提示都**不进 pi 对话历史**；选中当前会话只回执，不切换。
 - 名单是否「已初始化」是独立持久事实，不等于「自动连接已启用」：主动 `Disconnect` 撤销自动连接，
   但已初始化的名单（包括空名单）在重连时**不会**重新把当前会话塞回去。
@@ -127,6 +132,7 @@ pi 处理一个轮次时若超过阈值（默认 180 秒，可在 `/wechat-setti
 `session replace dispatched` / `session replace credited` /
 `session replace credit not persisted` / `session replace cancelled by extension` / `session replace abandoned — …` /
 `session replace request dropped on shutdown` / `session options cleared on disconnect` / `switch separator not delivered` /
+`switch recap read` / `switch recap unavailable` /
 `held messages dropped` / `journal entry skipped — session ownership not proven` /
 `auto-connect enabled workspace` / `auto-connect skipped — no usable stored credentials` /
 `auto-connect credentials probe failed` / `auto-connect stopped before QR — re-authentication required`。
@@ -183,7 +189,7 @@ agent 需要把文件（图片 / 视频 / 文档）发回微信时，调用 `wec
 - **stop 折叠积压**：`stop` 中止当前 turn 时，排队消息折叠成历史摘要注入下一条，不逐条追过时内容。
 - **不活跃超时**：轮次卡住（脚本挂起、等权限确认、模型长时间无输出）超过阈值时微信侧提示一次并附最新进度，不自动中止。
 - **命令穿透可配**：`/wechat-setting` 面板按项目级/用户级（Tab 切换）+ 原生/透传/设置（←/→ 切换）两级 tab 配置，`/` 进入逐字符筛选（所有 tab 可用）；默认关、三条豁免、`/help` 默认开；持久化到 wechatbot.json。
-- **欢迎语**：每次（重）连接后对某用户首条消息回发一份 `/help`，规避「无 context_token 无法主动推送」的平台限制。
+- **欢迎语**：每次（重）连接后对某用户首条消息回发一份 `/help`，规避「无 context_token 无法主动推送」的平台限制；会话切换交接引起的重连不补发。
 - **结束处理正确**：被中止（aborted）静默不回复；出错（error）回传错误摘要；正常结束才回文本。
 - **优雅退出**：会话关闭时完整等待轮询停止 + `notifyStop` 完成。
 - **状态可观测**：pi 状态栏显示 connected / processing +N queued / error，含排队计数。
