@@ -6,10 +6,14 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   nodejs:
     name: Node.js (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -19,20 +23,28 @@ jobs:
         working-directory: nodejs
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       # 用 lockfile 确定性安装：npm 10 对 vitest 4 的 peer 集合会在全新解析时
       # 触发 arborist 崩溃（Cannot read properties of null (reading 'edgesOut')）
       - run: npm ci
-      - run: npm run build
-      - run: npx vitest run
-        env:
-          NODE_OPTIONS: --experimental-vm-modules
+      - run: >-
+          npm run check -- --reporter=default --reporter=junit
+          --outputFile.junit=test-results.xml
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: nodejs-tests-${{ matrix.os }}
+          path: nodejs/test-results.xml
+          retention-days: 7
 
   pi-agent:
     name: pi-agent (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -44,21 +56,30 @@ jobs:
         working-directory: pi-agent
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       # 批次与关停契约依赖同一提交的 SDK；不让 CI 误测 npm 上的旧版。
       - run: npm ci && npm run build
         working-directory: nodejs
-      - run: npm install --no-save ../nodejs
-      - run: npm run typecheck
-      - run: npm test
-        env:
-          NODE_OPTIONS: --experimental-vm-modules
+      # lockfile 的 file: 依赖指向刚构建的同仓 SDK。
+      - run: npm ci
+      - run: >-
+          npm run check -- --reporter=default --reporter=junit
+          --outputFile.junit=test-results.xml
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: pi-agent-tests-${{ matrix.os }}
+          path: pi-agent/test-results.xml
+          retention-days: 7
 
   python:
     name: Python (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -68,15 +89,24 @@ jobs:
         working-directory: python
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
-      - run: pytest
+      - run: pytest --junitxml=test-results.xml
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: python-tests-${{ matrix.os }}
+          path: python/test-results.xml
+          retention-days: 7
 
   golang:
     name: Go (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -86,6 +116,8 @@ jobs:
         working-directory: golang
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           # Go ≤1.23.2 binaries lack LC_UUID and are killed by dyld on current
@@ -97,17 +129,35 @@ jobs:
   rust:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - run: cargo build
+      - run: cargo build --locked
         working-directory: rust
-      - run: cargo test
+      - run: cargo test --locked
         working-directory: rust
+
+  required:
+    name: CI required
+    # 任意矩阵作业失败、取消或跳过，都不能放行。
+    if: ${{ always() }}
+    needs: [nodejs, pi-agent, python, golang, rust]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RESULTS: ${{ toJSON(needs.*.result) }}
+    steps:
+      - shell: bash
+        run: |
+          printf 'Required job results: %s\n' "$RESULTS"
+          jq -e 'length == 5 and all(. == "success")' <<< "$RESULTS"

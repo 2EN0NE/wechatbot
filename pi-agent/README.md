@@ -30,7 +30,7 @@ pi -e npm:@wechatbot/pi-agent
 git clone https://github.com/corespeed-io/wechatbot
 cd wechatbot
 (cd nodejs && npm ci && npm run build)
-cd pi-agent && npm install --no-save ../nodejs
+cd pi-agent && npm ci
 
 # 直接加载
 pi -e ./src/index.ts
@@ -267,7 +267,7 @@ journal 的 `admitted` 记录也带 `clientIds`：崩溃回放**在启动轮询�
 若锁文件损坏，或进程在更新锁时退出留下 `.gate`，桥保守拒绝连接。先确认没有进程还在使用微信桥或更新锁，再按提示移除对应文件（见 `docs/adr/0017`）。验证时也可给两个 pi 进程设置不同的配置目录，确认第二个仍被拒绝。
 关停期间状态栏显示 `stopping`，日志从 `bridge stopping — waiting for SDK and inbound work` 到 `bridge stopped — SDK and inbound work drained`。后者表示旧 SDK 和桥接在途任务已收尾、已尝试释放锁；释放失败另有 `bridge lock release failed`。
 
-自动化验证：在 `nodejs/` 运行 `npm test`（真实 SDK 生命周期，仅替换外部 HTTP）；按本地开发步骤安装同提交 SDK 后，在 `pi-agent/` 运行 `npm run typecheck && npm test`（桥接事件、归组、归属和锁）。本仓库不发布到 npm：桥的 `@wechatbot/wechatbot` 依赖写的是 `file:../nodejs`（同仓源码，版本线 `0.1.0`）；哪天真要发布，先改包名/scope，再把这条依赖换成 `^0.1.0`（见 `docs/adr/0001-versioning.md`）。
+自动化验证：按[仓库开发验证](../README.md#开发验证)依次在 `nodejs/`、`pi-agent/` 运行 `npm run check`。前者构建 SDK 并验证生命周期（仅替换外部 HTTP），后者检查类型与桥接事件、归组、归属和锁。本仓库不发布到 npm：桥的 `@wechatbot/wechatbot` 依赖写的是 `file:../nodejs`（同仓源码，版本线 `0.1.0`）；哪天真要发布，先改包名/scope，再把这条依赖换成 `^0.1.0`（见 `docs/adr/0001-versioning.md`）。
 
 ### 崩溃回放演练（真机 UAT）
 

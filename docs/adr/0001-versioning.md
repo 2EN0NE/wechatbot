@@ -32,6 +32,6 @@
 
 - 0.x 期任何 breaking change 只抬 minor，使用方的范围必须跟着改——这是 0.1.0 的固有代价，写进发布清单。
 - 降级副作用：`pi-agent` 0.1.3 → 0.1.0 会让"有新版本"的判定失效（本地/已装版本高于清单）。
-- 子包 tag 一律带前缀（`node-v*` / `py-v*` / `pi-agent-v*` / `golang/v*`）。**禁止打裸 `v*`**：`v0.1.0` 已被仓库级占用，而 `release.yml` 是 "create or update"，误打会改写既有 release notes。
+- 子包 tag 一律带前缀（`node-v*` / `py-v*` / `pi-agent-v*` / `golang/v*`）；裸 `vX.Y.Z` 保留给仓库级 release。`release.yml` 校验格式及同名非空 CHANGELOG 段落，只创建新 release，不覆盖历史说明。
 - 本机验证：两处 `npm ci`（证明 `package.json` 与 lock 一致）、`npm run typecheck`、全量测试、断言 `iLink-App-ClientVersion` / `bot_agent` / `channel_version` 不随包版本漂移。注意 `^0.1.0` 形式的范围在本地不可解析，验证须走 `file:../nodejs`。
 - 真机验证（TODO，需手机扫码）：登录一次 + 收发各一条，确认网关对 `channel_version: 0.1.0`（`iLink-App-ClientVersion` = `0x00000100`）无异常，证据留在 `~/.pi/logs/wechat_<日期>.log`。

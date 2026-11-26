@@ -16,7 +16,7 @@ Go module path 指向 `github.com/corespeed-io/wechatbot/golang`；crate `wechat
 | 工作流 | 触发 | 作用 |
 |---|---|---|
 | `ci.yml` | push / PR 到 main | 各语言测试 + 类型检查 |
-| `release.yml` | push `v*` tag | 从 `CHANGELOG.md` 提取同名段，create **或 update** GitHub release |
+| `release.yml` | push `v*` tag | 校验仓库级 tag 和同名非空段落，仅创建新 GitHub release |
 
 ## 改版本号（发版清单）
 
@@ -39,17 +39,17 @@ Go module path 指向 `github.com/corespeed-io/wechatbot/golang`；crate `wechat
 ## 子包 tag 与仓库级 release
 
 - 子包 tag 一律带前缀：`node-v*` / `py-v*` / `pi-agent-v*` / `golang/v*`。
-- **禁止打裸 `vX.Y.Z`**：`release.yml` 由 `v*` 触发且是 "create or update"，误打会**改写既有 release notes**。
-- 仓库级 release 只跟 `CHANGELOG.md` 的 `## vX.Y.Z` 段走；历史段只追加不改写。
+- **子包禁止打裸 `vX.Y.Z`**；该格式仅用于仓库级 release。
+- 仓库级 release 只跟 `CHANGELOG.md` 的非空 `## vX.Y.Z` 段走；历史段只追加不改写。工作流拒绝覆盖已存在的 release。
 
 ## 验证
 
 ```bash
 # SDK（nodejs）
-cd nodejs && npm ci && npm run build && npx vitest run
+cd nodejs && npm ci && npm run check
 
 # 桥（pi-agent）：必须装同仓同提交的 SDK
-cd ../pi-agent && npm install --no-save ../nodejs && npm run typecheck && npm test
+cd ../pi-agent && npm ci && npm run check
 
 # Python
 cd ../python && uv run --with pytest pytest -q

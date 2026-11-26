@@ -13,29 +13,35 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Extract changelog section
+      - name: Validate tag and extract changelog section
+        shell: bash
         run: |
-          # 从 CHANGELOG.md 提取与 tag 同名的版本段落（"## vX.Y.Z" 到下一个 "## " 之间）
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a repository release tag in vX.Y.Z format"
+            exit 1
+          fi
+          # 从 CHANGELOG.md 提取与 tag 同名的版本段落，不接受缺失或空段落。
           awk -v ver="$GITHUB_REF_NAME" '
             /^## / && found { exit }
             $0 == "## " ver { found=1; next }
             found { print }
-          ' CHANGELOG.md > /tmp/release-notes.md
-          LINES=$(wc -l < /tmp/release-notes.md | tr -d ' ')
-          echo "--- extracted $LINES lines ---"
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes.md"; then
+            echo "::error::No changelog notes for $GITHUB_REF_NAME"
+            exit 1
+          fi
 
-      - name: Create or update release
+      - name: Create release without editing existing notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "Release exists — updating notes"
-            gh release edit "$GITHUB_REF_NAME" \
-              --notes-file /tmp/release-notes.md
-          else
-            echo "Creating release"
-            gh release create "$GITHUB_REF_NAME" \
-              --title "$GITHUB_REF_NAME" \
-              --notes-file /tmp/release-notes.md
+            echo "::error::Release $GITHUB_REF_NAME exists; refusing to edit"
+            exit 1
           fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"

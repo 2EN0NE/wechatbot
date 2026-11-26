@@ -32,8 +32,8 @@
 - 纯本地自用，**不向 npm / PyPI / crates.io 发布**；包名与 scope 仍属上游。策略见 [`docs/adr/0001-versioning.md`](docs/adr/0001-versioning.md)。
 - 子包版本线已重置为 `0.1.0`；此前的子包版本不构成兼容承诺。发版要改哪几处、怎么验，见 [`.pi/skills/publish/SKILL.md`](.pi/skills/publish/SKILL.md)。
 - **协议自称与包版本解耦**：`ILINK_PROTOCOL_CLIENT_VERSION` / `ChannelVersion` 是发给 iLink 网关的值，不随包版本变；改它属协议侧决策，需真机验证。
-- 子包 tag 必须带前缀（`node-v*` / `py-v*` / `pi-agent-v*` / `golang/v*`）；禁止裸 `v*`（`release.yml` 会改写既有 release notes）。
-- 桥对 SDK 的依赖是 `file:../nodejs`（同仓源码）；本地验证必须先 `cd nodejs && npm run build`，再 `cd pi-agent && npm install --no-save ../nodejs`。
+- 子包 tag 必须带前缀（`node-v*` / `py-v*` / `pi-agent-v*` / `golang/v*`）；裸 `vX.Y.Z` 只用于仓库级 release。发布工作流要求同名非空 CHANGELOG 段落，不覆盖既有 release。
+- 桥对 SDK 的依赖是 `file:../nodejs`（同仓源码）；本地和 CI 都先构建 `nodejs/`，再在 `pi-agent/` 运行 `npm ci`，依赖链接到同仓构建产物。
 
 ## pi 扩展开发注意
 
@@ -43,7 +43,7 @@
 
 ## 测试与可观测
 
-- 单测用 vitest：`cd pi-agent && npm test`；类型检查 `npm run typecheck`。验证批次与关停契约时，先构建 `nodejs/`，再在 `pi-agent/` 执行 `npm install --no-save ../nodejs`，避免误测 npm 旧版 SDK。
+- JS 快速门禁与 CI 共用各包的 `npm run check`；先跑 `nodejs/`（构建并测试），再跑 `pi-agent/`（类型检查并测试）。初次配置、CI 报告位置和远程门禁设置见 [README 的开发验证](README.md#开发验证)。
 - SDK 生命周期集成测试在 `nodejs/tests/client-lifecycle.test.ts`，只替换外部 HTTP 和测试存储时序；桥接回归验证归组、去重与锁释放顺序。关停可查 `bridge stopping — waiting for SDK and inbound work` / `bridge stopped — SDK and inbound work drained`。
 - 测试目录与源码分离（`pi-agent/test/`，tsconfig 已 exclude）。
 - 长程稳定性无法界面 e2e：靠统一状态栏（`updateStatus`，含队列计数）+ SDK 结构化日志观测。改完要能回答「桥现在什么状态、队列堆了几条」。

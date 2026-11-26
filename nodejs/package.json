@@ -16,8 +16,9 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
-    "test": "node --experimental-vm-modules node_modules/.bin/vitest run",
-    "test:watch": "node --experimental-vm-modules node_modules/.bin/vitest",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run build && npm test --",
     "lint": "tsc --noEmit",
     "prepublishOnly": "npm run build"
   },

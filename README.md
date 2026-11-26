@@ -208,6 +208,22 @@ wechatbot/
     └── architecture.md    #   架构 & SDK 对比
 ```
 
+## 开发验证
+
+安装 Node.js 22 后，从仓库根目录运行：
+
+```bash
+(cd nodejs && npm ci && npm run check)
+(cd pi-agent && npm ci && npm run check)
+```
+
+可选：执行 `git config --local core.hooksPath .githooks` 启用本地 pre-push。
+钩子不安装依赖，按相同顺序构建 SDK、检查桥接类型并跑两套测试；锁文件变动后请重跑 `npm ci`。
+
+CI 在 PR 和推送到 `main` 时运行五个组件的测试矩阵。`CI required` 汇总各组件，失败、取消或跳过都不会通过。Node.js、pi-agent 和 Python 的 JUnit 报告在 Actions 运行页的 Artifacts 保留 7 天；Go 和 Rust 的测试输出可在对应作业日志检查。作业运行超时与 runner 排队是两回事：若作业未领到 runner，请查看 Actions 注解，不能按测试失败处理。
+
+仓库管理员需在 `main` 分支规则中要求通过 PR 合并、要求最新分支通过 `CI required`，并关闭绕过。先让此工作流在 PR 上产生一次该检查，再把它设为必选。
+
 ## ⭐ Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=corespeed-io/wechatbot&type=Date)](https://star-history.com/#corespeed-io/wechatbot&Date)

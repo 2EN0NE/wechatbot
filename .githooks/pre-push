@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 安装依赖只在初始化或锁文件变化时做，推送检查不访问网络。
+cd "$(git rev-parse --show-toplevel)"
+for package in nodejs pi-agent; do
+  if [[ ! -d "$package/node_modules" ]]; then
+    printf 'Missing %s dependencies. Run npm ci in that directory.\n' "$package" >&2
+    exit 1
+  fi
+  printf '\n==> %s: npm run check\n' "$package"
+  (cd "$package" && npm run check)
+done
