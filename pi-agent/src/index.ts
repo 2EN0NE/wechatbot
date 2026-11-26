@@ -64,6 +64,7 @@ import {
   type WechatTurn,
 } from "./bridge-state.js";
 import { buildPiContent } from "./inbound.js";
+import { recordTurnSettlement } from "./intake.js";
 import {
   acquireBridgeLock,
   releaseBridgeLock,
@@ -462,10 +463,8 @@ export default function wechatBridge(pi: ExtensionAPI) {
    * 到底结算没有」自相矛盾（adr/0013 把这条日志当作回放验证的证据）。
    */
   async function settleTurn(turn: WechatTurn): Promise<void> {
-    // 报文身份在这里才算「处理完成」（adr/0015）：崩溃在这之前，平台重投仍会被再处理一次。
-    persistClientIds(turn.clientIds ?? []);
-    if (!turn.turnId) return;
-    if (!(await journal.settle(turn.turnId))) return;
+    const journalWrite = recordTurnSettlement(turn, persistClientIds, journal);
+    if (!journalWrite || !(await journalWrite)) return;
     metrics.settled();
     log.info("journal settled", {
       turnId: turn.turnId,
