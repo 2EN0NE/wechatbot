@@ -1,0 +1,1 @@
+{"version":3,"file":"parser.d.ts","sourceRoot":"","sources":["../../src/message/parser.ts"],"names":[],"mappings":"AAAA,OAAO,EAAgC,KAAK,WAAW,EAAwB,MAAM,sBAAsB,CAAA;AAC3G,OAAO,KAAK,EAGV,eAAe,EAKhB,MAAM,YAAY,CAAA;AAEnB;;;GAGG;AACH,qBAAa,aAAa;IACxB;;;OAGG;IACH,KAAK,CAAC,IAAI,EAAE,WAAW,GAAG,eAAe,GAAG,IAAI;CAuEjD"}

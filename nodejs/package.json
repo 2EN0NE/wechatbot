@@ -1,6 +1,7 @@
 {
   "name": "@wechatbot/wechatbot",
   "version": "0.1.0",
+  "private": true,
   "description": "WeChat iLink Bot SDK — modular, extensible, production-grade",
   "type": "module",
   "exports": {
@@ -20,7 +21,7 @@
     "test:watch": "vitest",
     "check": "npm run build && npm test --",
     "lint": "tsc --noEmit",
-    "prepublishOnly": "npm run build"
+    "prepare": "node scripts/prepare-build.mjs"
   },
   "files": [
     "dist",

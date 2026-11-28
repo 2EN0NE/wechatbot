@@ -19,49 +19,30 @@ Connect any agent to WeChat in 5 minutes. Inspired by [openclaw-weixin](https://
 
 ## 📦 SDKs
 
-| SDK | Install | Status |
-|-----|---------|--------|
-| [Node.js](nodejs/) | `npm install @wechatbot/wechatbot` | ✅ Production Ready |
-| [Python](python/) | `pip install wechatbot-sdk` | ✅ Production Ready |
-| [Go](golang/) | `go get github.com/corespeed-io/wechatbot/golang` | ✅ Production Ready |
-| [Rust](rust/) | `cargo add wechatbot` | ✅ Production Ready |
+| SDK | Local install | Status |
+| ----- | ----- | ----- |
+| [Node.js](nodejs/) | `cd nodejs && npm ci` (builds into `dist/`) | ✅ Production Ready |
+| [Python](python/) | `cd python && pip install -e .` | ✅ Production Ready |
+| [Go](golang/) | import inside this repo (module path still points upstream) | ✅ Production Ready |
+| [Rust](rust/) | `cd rust && cargo build` | ✅ Production Ready |
 
-## 🔧 Quick Install (Prebuilt Binaries)
+> **These names are already taken on the public registries**: `@wechatbot/wechatbot@2.2.0`,
+> `wechatbot-sdk@0.3.0`, crates.io `wechatbot@0.4.0`, and the Go module path points at
+> `corespeed-io/wechatbot`. This repo is on the `0.1.0` line and **publishes nowhere**, so
+> `npm install` / `pip install` / `cargo add` / `go get` by name fetch **a different upstream
+> implementation** — no error, different behavior. Install from source, see
+> [ADR-0001](docs/adr/0001-versioning.md).
 
-No build tools needed — download and run. Supports **Windows / macOS / Linux**.
+## 🔧 Echo Bot Example
 
-**macOS / Linux:**
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/corespeed-io/wechatbot/main/install.sh | bash
-```
-
-**Windows (PowerShell):**
-
-```powershell
-irm https://raw.githubusercontent.com/corespeed-io/wechatbot/main/install.ps1 | iex
-```
-
-**Pin a version:**
+Repository-level releases carry changelog notes only — **no prebuilt binaries**. The assets
+`install.sh` / `install.ps1` expect (`releases/download/<tag>/wechatbot-echo-bot-<os>-<arch>`)
+never exist, so those scripts are currently unusable. Build locally:
 
 ```bash
-# macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/corespeed-io/wechatbot/main/install.sh | bash -s -- --version v0.1.0
-
-# Windows
-install.ps1 -Version v0.1.0
+cd golang && go build -o /tmp/wechatbot-echo-bot ./examples/echo-bot
+/tmp/wechatbot-echo-bot
 ```
-
-Or download directly from [GitHub Releases](https://github.com/corespeed-io/wechatbot/releases).
-
-| Platform | Go Binary | Rust Binary |
-|----------|----------|------------|
-| Windows x64 | ✅ `windows-amd64.exe` | ✅ `rust-windows-amd64.exe` |
-| Windows ARM64 | ✅ `windows-arm64.exe` | 🔜 |
-| macOS x64 | ✅ `darwin-amd64` | ✅ `rust-darwin-amd64` |
-| macOS ARM64 | ✅ `darwin-arm64` | ✅ `rust-darwin-arm64` |
-| Linux x64 | ✅ `linux-amd64` | ✅ `rust-linux-amd64` |
-| Linux ARM64 | ✅ `linux-arm64` | ✅ `rust-linux-arm64` |
 
 ## ⚡ Quick Start
 
@@ -119,8 +100,10 @@ bot.run().await?;
 Chat with [Pi coding agent](https://github.com/badlogic/pi-mono) directly from WeChat — scan QR code to connect.
 
 ```bash
-# Install the extension (recommended)
-pi install npm:@wechatbot/pi-agent
+# This repo publishes no npm package: the same name on npm is an older upstream
+# implementation with no /new, no /resume, and no remote-confirm exemption.
+(cd nodejs && npm ci) && (cd pi-agent && npm ci)
+pi install ./pi-agent
 
 # Then in Pi:
 /wechat          # Show QR code → Scan with WeChat → Connected!

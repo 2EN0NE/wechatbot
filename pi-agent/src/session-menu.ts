@@ -192,6 +192,15 @@ export function buildReplaceRefused(gateMode: string, reason: string): string {
   return `Cannot replace the session: a TUI confirmation prompt would block it.\nReason: exemption=${gateMode}. ${reason}`;
 }
 
+/**
+ * ADR-0024：本机没有闸门接口时，会话替换直接派发，改用 `ui_prompt_*` 事后观测。
+ * 这个回执是「真的出现了确认框、停在那里等人按」的唯一可见信号。
+ */
+export function buildTuiPromptWaiting(kind: string, title?: string): string {
+  const what = title ? `"${title}"` : `a ${kind} prompt`;
+  return `Session change is waiting on a TUI prompt: ${what} appeared in the pi terminal. Answer it there to continue; choosing Cancel leaves the current session unchanged.`;
+}
+
 export function buildInternalCommandMissing(command: string): string {
   return `Cannot change session: the bridge's internal command /${command} is not registered (another extension may have taken the name). Restart pi and check for extension conflicts.`;
 }

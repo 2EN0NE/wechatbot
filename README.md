@@ -19,12 +19,18 @@
 
 ## 📦 SDK 一览
 
-| SDK | 安装 | 状态 |
-|-----|------|------|
-| [Node.js](nodejs/) | `npm install @wechatbot/wechatbot` | ✅ 生产就绪 |
-| [Python](python/) | `pip install wechatbot-sdk` | ✅ 生产就绪 |
-| [Go](golang/) | `go get github.com/corespeed-io/wechatbot/golang` | ✅ 生产就绪 |
-| [Rust](rust/) | `cargo add wechatbot` | ✅ 生产就绪 |
+| SDK | 本地安装 | 状态 |
+| ----- | ----- | ----- |
+| [Node.js](nodejs/) | `cd nodejs && npm ci`（构建到 `dist/`） | ✅ 生产就绪 |
+| [Python](python/) | `cd python && pip install -e .` | ✅ 生产就绪 |
+| [Go](golang/) | 同仓内直接 import（module path 仍属上游） | ✅ 生产就绪 |
+| [Rust](rust/) | `cd rust && cargo build` | ✅ 生产就绪 |
+
+> **这些包名在公共 registry 上都已被上游占用**：`@wechatbot/wechatbot@2.2.0`、`wechatbot-sdk@0.3.0`、
+crates.io `wechatbot@0.4.0`、Go module path 指向 `corespeed-io/wechatbot`。本仓版本线是 `0.1.0`
+> 且**不向任何 registry 发布**，所以 `npm install` / `pip install` / `cargo add` / `go get` 按名字装到的是
+> **另一份上游实现**——不报错，但行为与本文档描述的不同。要本仓代码请从源码安装，见
+> [ADR-0001](docs/adr/0001-versioning.md)。
 
 ## ⚡ 快速开始
 
@@ -168,20 +174,25 @@ graph TD
 在微信中直接与 [Pi 编程助手](https://github.com/badlogic/pi-mono) 对话 — 扫码即连。详见 [pi-agent/README.md](pi-agent/README.md)。
 
 ```bash
-pi install npm:@wechatbot/pi-agent
-/wechat          # 显示二维码 → 微信扫码 → 连接成功！
+# 从 git 装（推荐）：仓库根的 pi 清单 + 入库的 nodejs/dist，安装侧不需要构建
+pi install git:github.com/2EN0NE/wechatbot
 ```
 
-## 🔧 预编译 Echo Bot
+安装自己的 fork 时，把 `2EN0NE/wechatbot` 换成 fork 的所有者和仓库名。启动 Pi 后执行 `/wechat` 扫码连接。
+本地开发安装见 [桥接文档](pi-agent/README.md#从本仓目录安装开发用)。
 
-不想写代码？可以直接下载预编译的 Echo Bot 体验。详见 [GitHub Releases](https://github.com/corespeed-io/wechatbot/releases)。
+**不要按名字安装**（`pi install npm:@wechatbot/pi-agent` / `pi -e npm:...`）: 拿到的是上游 0.1.3，
+微信里发 `/new`、`/resume` 会毫无反应。不要单独复制 `pi-agent/`：`file:../nodejs` 依赖要求保留同仓的
+`nodejs/`（含入库的 `dist/`）。细节见 [pi-agent/README.md](pi-agent/README.md#安装)。
+
+## 🔧 Echo Bot 示例
+
+仓库级 release 只带变更说明，**不含预编译二进制**，所以 `install.sh` / `install.ps1` 期望的
+`releases/download/<tag>/wechatbot-echo-bot-<os>-<arch>` 资产并不存在，暂不可用。本地构建：
 
 ```bash
-# macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/corespeed-io/wechatbot/main/install.sh | bash
-
-# Windows (PowerShell)
-irm https://raw.githubusercontent.com/corespeed-io/wechatbot/main/install.ps1 | iex
+cd golang && go build -o /tmp/wechatbot-echo-bot ./examples/echo-bot
+/tmp/wechatbot-echo-bot
 ```
 
 ## 📁 项目结构
@@ -219,6 +230,10 @@ wechatbot/
 
 可选：执行 `git config --local core.hooksPath .githooks` 启用本地 pre-push。
 钩子不安装依赖，按相同顺序构建 SDK、检查桥接类型并跑两套测试；锁文件变动后请重跑 `npm ci`。
+
+`nodejs/dist` 随 Git 安装分发（`.gitignore` 对它例外），目的是让 `pi install git:github.com/2EN0NE/wechatbot`
+在安装侧无需构建工具链。改了 `nodejs/src` 就要在同一提交里重建：`cd nodejs && npm run build`；
+CI 从空目录重建后检查 `git status --porcelain -- nodejs/dist`，也会拦下源码删除后遗留的旧产物。
 
 CI 在 PR 和推送到 `main` 时运行五个组件的测试矩阵。`CI required` 汇总各组件，失败、取消或跳过都不会通过。Node.js、pi-agent 和 Python 的 JUnit 报告在 Actions 运行页的 Artifacts 保留 7 天；Go 和 Rust 的测试输出可在对应作业日志检查。作业运行超时与 runner 排队是两回事：若作业未领到 runner，请查看 Actions 注解，不能按测试失败处理。
 

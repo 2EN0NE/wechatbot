@@ -91,6 +91,7 @@ import { authorizationState } from "./authorize.js";
 import { createJournal } from "./journal.js";
 import {
   armConfirmGate,
+  confirmGateAbsent,
   confirmGateLastError,
   confirmGateMode,
 } from "./confirm-gate.js";
@@ -163,6 +164,7 @@ import {
   buildSwitchSeparator,
   buildSwitchWaiting,
   buildTargetExpired,
+  buildTuiPromptWaiting,
   type SessionMenuEntry,
 } from "./session-menu.js";
 import { recapFromSessionLines, type SessionRecap } from "./session-recap.js";
@@ -246,6 +248,14 @@ let pendingAfterReconnect:
 /** 切换受理后到达的正文：目标会话就绪且分隔提示送达前不派发（ADR-0021）。 */
 const heldMessages: IncomingMessage[] = [];
 
+/**
+ * 正在等人按的 TUI 确认框（ADR-0024）。`ui_prompt_start/end` 是 pi 的通知型生命周期事件：
+ * 没有闸门接口时不做事前猜测，只看框是否真的出现，并把它变成微信可见的回执。
+ */
+let waitingTuiPrompt: { kind: string } | null = null;
+/** 同一个框只提醒一次（嵌套框会合并成一段 span，但重复 start 仍可能发生）。 */
+let tuiPromptNotified = false;
+
 // 远端豁免（adr/0014）：微信连接期间 arm，断开即 disarm。解除函数同样跨实例保留——
 // 旧实例 session_shutdown 停 bot 时要用它释放占用。
 let disarmConfirmGate: (() => void) | undefined;
@@ -275,6 +285,8 @@ export function __resetSessionNavigationStateForTests(): void {
   pendingAfterReconnect = null;
   heldMessages.length = 0;
   reloadRequestedAt = 0;
+  waitingTuiPrompt = null;
+  tuiPromptNotified = false;
 }
 
 /**
@@ -700,7 +712,10 @@ export default function wechatBridge(pi: ExtensionAPI) {
     if (switchWaitTimer) clearTimeout(switchWaitTimer);
     switchWaitTimer = setTimeout(() => {
       switchWaitTimer = null;
-      void sendTextReply(msg, buildSwitchWaiting()).catch((e) =>
+      const notice = replacePromptReply === msg && waitingTuiPrompt
+        ? buildTuiPromptWaiting(waitingTuiPrompt.kind)
+        : buildSwitchWaiting();
+      void sendTextReply(msg, notice).catch((e) =>
         log.warn("switch wait notice failed", { error: String(e) }),
       );
     }, SWITCH_WAIT_NOTICE_MS);
@@ -714,8 +729,8 @@ export default function wechatBridge(pi: ExtensionAPI) {
 
   /** 切换还在路上（已受理未完成）：此间到达的正文既不派发也不归组。 */
   function isSwitchPending(): boolean {
-    if (pendingAfterReconnect?.kind === "switch") return true;
-    if (pendingReplace?.action.kind !== "switch") return false;
+    if (pendingAfterReconnect) return true;
+    if (!pendingReplace) return false;
     // 派发是「发后不管」：handler 可能永远不执行（实例被 TUI 切换 / `/reload` 重建）。
     // 超过 TTL 的残留请求不得把后续正文无限期暂存。
     return Date.now() - pendingReplace.at <= PENDING_REPLACE_TTL_MS;
@@ -792,12 +807,19 @@ export default function wechatBridge(pi: ExtensionAPI) {
       .some((c) => c.name === name && c.source === "extension");
   }
 
-  /** 会话替换前置自检（ADR-0014 D3）：未 armed 就明确拒绝，不让用户干等。 */
+  /** 会话替换前置自检（ADR-0014 D3 / ADR-0024）：未 armed 就明确拒绝，不让用户干等。 */
   function replaceRefusal(): string | null {
     const gateMode = confirmGateMode();
     if (gateMode === "armed") return null;
+    // 只在确认接口缺失时放行；坏接口不能证明守卫没加载（ADR-0024）。
+    if (confirmGateAbsent()) {
+      log.info("session replace allowed — no confirm gate in this process", {
+        mode: gateMode,
+      });
+      return null;
+    }
     const probeError = confirmGateLastError();
-    const reason = probeError
+    const reason = probeError !== undefined
       ? `the confirm-gate API raised: ${probeError}`
       : gateMode === "off"
         ? "Start pi with --unattended-confirm (and make sure the selector extension is installed)."
@@ -829,7 +851,10 @@ export default function wechatBridge(pi: ExtensionAPI) {
       await sendTextReply(msg, buildInternalCommandMissing(INTERNAL_SESSION_COMMAND));
       return;
     }
-    if (pendingReplace && Date.now() - pendingReplace.at <= PENDING_REPLACE_TTL_MS) {
+    if (
+      pendingAfterReconnect ||
+      (pendingReplace && Date.now() - pendingReplace.at <= PENDING_REPLACE_TTL_MS)
+    ) {
       await sendTextReply(msg, buildReplaceBusy());
       return;
     }
@@ -837,7 +862,13 @@ export default function wechatBridge(pi: ExtensionAPI) {
     // 「已受理」回执放在派发点：handler 可能永远不执行（命令缺失、实例被替换）。
     // 切换不发即时回执——ADR-0021 只允许超过 2 秒时发一次等待提示。
     if (action.kind === "new") {
-      await sendTextReply(msg, bridgeNotices.newSessionStarting());
+      try {
+        await sendTextReply(msg, bridgeNotices.newSessionStarting());
+      } catch (error) {
+        pendingReplace = null;
+        await dropHeldMessages("new-start-notice-undelivered");
+        throw new Error("New session request was not dispatched: acknowledgement failed", { cause: error });
+      }
     } else {
       startSwitchWaitNotice(msg);
     }
@@ -1347,15 +1378,25 @@ export default function wechatBridge(pi: ExtensionAPI) {
       lines.push("Context: unknown");
     }
     if (lines.length === 0) lines.push("No usage data yet.");
-    // 远端豁免状态（adr/0014）：只有 armed 时 /new、/fork 才不会被 TUI 确认框拦住。
+    // 远端豁免状态（adr/0014），并区分「没装闸门」与「装了没授权」（ADR-0024）：
+    // 两者都读到 off，但处置完全不同——后者要改启动命令，前者本就无需授权。
     const gateMode = confirmGateMode();
-    lines.push(
-      gateMode === "armed"
-        ? "Exemption: armed — TUI confirmations auto-answer"
-        : gateMode === "licensed-idle"
-          ? "Exemption: licensed-idle — WeChat bridge not connected"
-          : "Exemption: off — start pi with --unattended-confirm",
-    );
+    if (gateMode === "armed") {
+      lines.push("Exemption: armed — TUI confirmations auto-answer");
+    } else if (gateMode === "licensed-idle") {
+      lines.push("Exemption: licensed-idle — WeChat bridge not connected");
+    } else if (confirmGateAbsent()) {
+      lines.push(
+        "Exemption: not-gated — no confirm-gate extension; session replace relies on ui_prompt alerts",
+      );
+    } else if (confirmGateLastError() !== undefined) {
+      lines.push("Exemption: off — confirm-gate API probe failed; check the pi extension");
+    } else {
+      lines.push("Exemption: off — start pi with --unattended-confirm");
+    }
+    if (waitingTuiPrompt) {
+      lines.push(`TUI prompt: waiting (${waitingTuiPrompt.kind})`);
+    }
     // 当前 run 归属（adr/0016）：来源靠 claim 判定，不靠 prompt 文本。
     lines.push(`Origin: ${originLabel(runOrigin)}`);
     // 可恢复名单占用（ADR-0018 的 P1 验收）：当前会话在不在名单里一目了然。
@@ -1587,6 +1628,8 @@ export default function wechatBridge(pi: ExtensionAPI) {
 
   // ── Native command handlers ──────────────────────────────────────────
 
+  let replacePromptReply: IncomingMessage | null = null;
+
   /**
    * 真正的会话替换（新建或切入）：由内部命令 handler 调用，拿到的是**命令级** ctx。
    *
@@ -1619,21 +1662,31 @@ export default function wechatBridge(pi: ExtensionAPI) {
           };
 
     try {
+      if (action.kind === "switch") {
+        // Pi 宿主的失效目录选择器不发 ui_prompt_*；在调用切换前按 Pi 的口径读取目标目录。
+        const targetCwd = SessionManager.open(action.sessionPath).getCwd();
+        if (!(await stat(targetCwd)).isDirectory()) {
+          throw new Error(`Session working directory is not a directory: ${targetCwd}`);
+        }
+      }
+      replacePromptReply = msg;
       const result =
         action.kind === "new"
           ? await cmdCtx.newSession()
           : await cmdCtx.switchSession(action.sessionPath);
+      replacePromptReply = null;
       if (result && result.cancelled) {
         // pi 侧取消了替换：会话未变，必须回滚待发通知，否则下一次真实 session_start
         // 会误触发重连并补发过期回执（adr/0014 D4）。
         pendingAfterReconnect = null;
         clearSwitchWaitNotice();
         log.info("session replace cancelled by extension", { kind: action.kind });
+        const resend = heldMessages.length ? " Messages sent while waiting were not delivered; please resend them." : "";
+        await dropHeldMessages("replace-cancelled");
         await sendTextReply(
           msg,
-          action.kind === "new" ? buildNewSessionCancelled() : buildSwitchCancelled(),
+          (action.kind === "new" ? buildNewSessionCancelled() : buildSwitchCancelled()) + resend,
         );
-        await dropHeldMessages("replace-cancelled");
         return;
       }
       log.info("session replaced", {
@@ -1641,17 +1694,18 @@ export default function wechatBridge(pi: ExtensionAPI) {
         via: INTERNAL_SESSION_COMMAND,
       });
     } catch (e) {
+      replacePromptReply = null;
       pendingAfterReconnect = null;
       clearSwitchWaitNotice();
       const error = e instanceof Error ? e.message : String(e);
       log.error("session replace failed", { kind: action.kind, error });
+      await dropHeldMessages("replace-failed");
       await sendTextReply(
         msg,
         action.kind === "new"
           ? `Failed to start new session: ${error}`
           : buildSwitchFailed(error),
       );
-      await dropHeldMessages("replace-failed");
     }
   }
 
@@ -3308,10 +3362,47 @@ export default function wechatBridge(pi: ExtensionAPI) {
     handler: startWechat,
   });
 
+  // TUI 确认框观测（ADR-0024）：没有闸门接口时不能靠事前授权判断，只能看框是否真的出现。
+  // 通知型事件，不可取消——我们只能把「停在那里等人按」变成微信可见的回执。
+  pi.on("ui_prompt_start", async (event) => {
+    const kind = typeof event.kind === "string" ? event.kind : "prompt";
+    const title =
+      typeof event.title === "string" && event.title.trim()
+        ? event.title.trim()
+        : undefined;
+    waitingTuiPrompt = { kind };
+    const reply = replacePromptReply;
+    log.warn("tui prompt waiting for a human", {
+      kind,
+      duringSessionReplace: reply !== null,
+    });
+    // 只在调用 pi 会话控制方法期间提醒，不把排队或重连阶段的提示框归给本次替换。
+    if (!reply || tuiPromptNotified) return;
+    tuiPromptNotified = true;
+    const waitTimer = switchWaitTimer;
+    try {
+      await sendTextReply(reply, buildTuiPromptWaiting(kind, title));
+      if (switchWaitTimer === waitTimer) clearSwitchWaitNotice();
+    } catch (e) {
+      log.warn("tui prompt notice failed", { error: String(e) });
+    }
+  });
+
+  pi.on("ui_prompt_end", () => {
+    if (!waitingTuiPrompt) return;
+    log.info("tui prompt answered", { kind: waitingTuiPrompt.kind });
+    waitingTuiPrompt = null;
+    tuiPromptNotified = false;
+  });
+
   pi.on("session_shutdown", async () => {
     timeoutTimer?.disarm();
     timeoutTimer = null;
     clearSwitchWaitNotice();
+    // 框不可能活过实例替换：不清会让新实例 /status 一直报「在等人按」。
+    replacePromptReply = null;
+    waitingTuiPrompt = null;
+    tuiPromptNotified = false;
     // 未执行的替换请求不跨实例存活（ADR-0021 只允许 pendingAfterReconnect 跨这道缝）：
     // 留着会让新实例的 isSwitchPending() 持续为真，把后续正文全部静默暂存。
     if (pendingReplace) {
@@ -3410,60 +3501,15 @@ export default function wechatBridge(pi: ExtensionAPI) {
     await reloadConfig(ctx);
     const after = pendingAfterReconnect;
     if (after) {
-      pendingAfterReconnect = null;
       clearSwitchWaitNotice();
-      // 新会话已就绪：用存储的凭证免扫码重登，恢复桥接。
-      await startWechat(undefined, ctx);
-      // 切换交接引起的重连**不重发**欢迎说明（ADR-0009 的「每次（重）连接后首条消息回发 /help」
-      // 只针对真重连）：用户就在同一个聊天里，切换分隔提示与回执已经交代了上下文，
-      // 再来一份六条说明就是噪声——曾经的表现是 /resume 之后同一段说明连着出现两次。
-      welcomedUsers.add(after.reply.userId);
-      const credit = await creditSessionAfterReplace(
-        ctx,
-        after.kind,
-        after.kind === "switch" ? after.insertIfMissing === true : false,
-      );
-      const credited = credit.credited;
-      if (!connected || !bot) {
-        log.warn("session replace notification skipped — bridge not connected", {
-          kind: after.kind,
-        });
-        await dropHeldMessages("reconnect-failed");
-        return;
+      try {
+        if (await finishSessionHandoff(after, ctx)) {
+          pendingAfterReconnect = null;
+          await drainHeldMessages(ctx);
+        }
+      } finally {
+        if (pendingAfterReconnect === after) pendingAfterReconnect = null;
       }
-      if (!credited) {
-        // ADR-0018：入列/记账未落盘就不宣告交接完成，也不提前放行正文。
-        log.error("session replace not credited — handoff not announced", { kind: after.kind });
-        await sendTextReply(after.reply, buildHandoffNotCredited()).catch((e) =>
-          log.warn("handoff notice failed", { error: String(e) }),
-        );
-        await dropHeldMessages("roster-credit-failed");
-        return;
-      }
-      if (after.kind === "new-ack") {
-        await sendTextReply(after.reply, buildNewSessionAck());
-        return;
-      }
-      // 先发分隔提示，送达后才放行等待正文（ADR-0021）。提示带上目标会话最近一问一答，
-      // 免得用户在微信里看不到上下文。
-      const recap = await readSessionRecap(currentSessionPath(ctx));
-      const delivered = await sendSwitchSeparator(
-        after.reply,
-        after.label,
-        recap,
-        credit.evictedLabel,
-      );
-      if (!delivered) {
-        log.error("switch separator undelivered — held messages kept back");
-        // 下一次可回复时先补发分隔提示并说明实际已切换，再请用户重发（ADR-0021）。
-        await sendTextReply(
-          after.reply,
-          `${buildSwitchSeparator(after.label, recap, credit.evictedLabel)}\n\n${buildSeparatorUndelivered()}`,
-        ).catch((e) => log.warn("separator fallback notice failed", { error: String(e) }));
-        await dropHeldMessages("separator-undelivered");
-        return;
-      }
-      await drainHeldMessages(ctx);
       return;
     }
     if (connected && bot) {
@@ -3480,6 +3526,54 @@ export default function wechatBridge(pi: ExtensionAPI) {
       }
     }
   });
+
+  async function finishSessionHandoff(
+    after: NonNullable<typeof pendingAfterReconnect>,
+    ctx: ExtensionContext,
+  ): Promise<boolean> {
+    await startWechat(undefined, ctx);
+    // 交接重连已有专用回执，不再重发欢迎说明（ADR-0009）。
+    welcomedUsers.add(after.reply.userId);
+    const credit = await creditSessionAfterReplace(
+      ctx,
+      after.kind,
+      after.kind === "switch" && after.insertIfMissing === true,
+    );
+    if (!connected || !bot) {
+      log.warn("session replace notification skipped — bridge not connected", { kind: after.kind });
+      await dropHeldMessages("reconnect-failed");
+      return false;
+    }
+    if (!credit.credited) {
+      // 入列未落盘就不宣告交接完成（ADR-0018）。
+      log.error("session replace not credited — handoff not announced", { kind: after.kind });
+      await sendTextReply(after.reply, buildHandoffNotCredited()).catch((e) =>
+        log.warn("handoff notice failed", { error: String(e) }),
+      );
+      await dropHeldMessages("roster-credit-failed");
+      return false;
+    }
+    if (after.kind === "new-ack") {
+      try {
+        await sendTextReply(after.reply, buildNewSessionAck());
+      } catch (error) {
+        await dropHeldMessages("new-ack-undelivered");
+        throw new Error("New session acknowledgement was not delivered", { cause: error });
+      }
+      return true;
+    }
+    // 先发分隔提示，送达后才放行等待正文（ADR-0021）。
+    const recap = await readSessionRecap(currentSessionPath(ctx));
+    if (await sendSwitchSeparator(after.reply, after.label, recap, credit.evictedLabel)) return true;
+    log.error("switch separator undelivered — held messages kept back");
+    // 补发分隔提示说明实际已切换，再请用户重发（ADR-0021）。
+    await sendTextReply(
+      after.reply,
+      `${buildSwitchSeparator(after.label, recap, credit.evictedLabel)}\n\n${buildSeparatorUndelivered()}`,
+    ).catch((e) => log.warn("separator fallback notice failed", { error: String(e) }));
+    await dropHeldMessages("separator-undelivered");
+    return false;
+  }
 }
 
 // ── Usage aggregation type ─────────────────────────────────────────────

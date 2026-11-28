@@ -21,7 +21,10 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
   getAgentDir: () => "/fake/agent",
   CONFIG_DIR_NAME: ".pi",
   // 名单列举（ADR-0018）：默认没有其它会话，用例可按需覆写。
-  SessionManager: { list: vi.fn(async () => []) },
+  SessionManager: {
+    list: vi.fn(async () => []),
+    open: vi.fn(() => ({ getCwd: () => "/proj" })),
+  },
 }));
 
 vi.mock("node:fs/promises", () => ({
@@ -32,7 +35,7 @@ vi.mock("node:fs/promises", () => ({
   mkdir: vi.fn(async () => {}),
   rename: vi.fn(async () => {}),
   appendFile: vi.fn(async () => {}),
-  stat: vi.fn(async () => ({ isFile: () => true })),
+  stat: vi.fn(async () => ({ isFile: () => true, isDirectory: () => true })),
   mkdtemp: vi.fn(async (prefix: string) => `${prefix}xyz`),
   unlink: vi.fn(async () => {}),
 }));
@@ -274,6 +277,7 @@ beforeEach(() => {
   h.failSeparatorTimes = 0;
   h.loginNeedsQr = false;
   vi.mocked(qrTerminal.generate).mockClear();
+  vi.mocked(stat).mockReset();
   vi.mocked(writeFile).mockReset();
   vi.mocked(writeFile).mockImplementation(async () => {});
   vi.mocked(readFile).mockImplementation(async () => ENOENT());
@@ -1423,6 +1427,25 @@ describe("远端豁免接线（ADR-0014）", () => {
     expect(refusal).not.toContain("Start pi with --unattended-confirm");
   });
 
+  it("读取闸门方法的 getter 抛错时拒绝替换，不当成未安装", async () => {
+    (globalThis as { __confirmGateApi?: unknown }).__confirmGateApi = {
+      get hasLicense() { throw new Error("Cannot read gate"); },
+    };
+    mockFiles({ "wechatbot.json": JSON.stringify({ commands: { status: "on" } }) });
+    const { pi, commands, commandCtx, flushCommands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    await commands.get("wechat-setting")!.handler(undefined, ctx);
+
+    await bot().onMessageCb(makeMsg("/new"));
+    await flushCommands();
+    await bot().onMessageCb(makeMsg("/status"));
+
+    expect(commandCtx.newSession).not.toHaveBeenCalled();
+    expect(replyTexts().join("\n")).toContain("the confirm-gate API raised: Cannot read gate");
+    expect(replyTexts().join("\n")).toContain("confirm-gate API probe failed");
+  });
+
   it("未 armed：/new 直接回执拒绝，不触达 ctx.newSession（不挂起）", async () => {
     const gate = installFakeConfirmGate({ licensed: false, armed: false });
     const { pi, commands, commandCtx } = makeFakePi();
@@ -1472,6 +1495,122 @@ describe("远端豁免接线（ADR-0014）", () => {
     expect(h.bots.length).toBe(botsBefore + 1);
     expect(
       replyTexts().some((t) => t.includes("New session started")),
+    ).toBe(true);
+  });
+});
+
+// ── 无闸门接口时的会话替换（ADR-0024）──────────────────────────────────
+
+// 会弹 session_before_switch 确认框的守卫扩展是向闸门包 import 的，包不在则守卫也加载不了。
+// 所以「接口不存在」不等于「有风险」：放行派发，改用 ui_prompt_* 事后观测。
+describe("无闸门接口时的会话替换（ADR-0024）", () => {
+  it("没有闸门接口时 /new 不再拒绝，照常派发到内部命令", async () => {
+    const { pi, commands, commandCtx, flushCommands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/new"));
+    await flushCommands();
+
+    expect(commandCtx.newSession).toHaveBeenCalledTimes(1);
+    expect(
+      replyTexts().some((t) =>
+        t.includes("a TUI confirmation prompt would block it"),
+      ),
+    ).toBe(false);
+    expect(
+      h.logCalls.some(
+        (c) =>
+          c.event ===
+          "session replace allowed — no confirm gate in this process",
+      ),
+    ).toBe(true);
+  });
+
+  it("替换在飞时冒出 TUI 框：微信收到等待回执，同一个框只提醒一次", async () => {
+    const { pi, handlers, commands, commandCtx, flushCommands } = makeFakePi();
+    // 手动控制 newSession 的完成时机：此刻 pendingAfterReconnect 已设、替换未完成。
+    let release!: (v: { cancelled: boolean }) => void;
+    commandCtx.newSession.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/new"));
+    await vi.waitFor(() => expect(commandCtx.newSession).toHaveBeenCalled());
+
+    await fire(
+      handlers,
+      "ui_prompt_start",
+      { kind: "select", title: "Clear session?" },
+      ctx,
+    );
+    const waiting = replyTexts().filter((t) =>
+      t.includes("waiting on a TUI prompt"),
+    );
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]).toContain("Clear session?");
+    expect(
+      h.logCalls.some((c) => c.event === "tui prompt waiting for a human"),
+    ).toBe(true);
+
+    // 提示框未关闭时，第二个请求不能覆盖原替换的交接信息。
+    await bot().onMessageCb(makeMsg("/new"));
+    expect(replyTexts().join("\n")).toContain("A session change is already in progress");
+    expect(commandCtx.newSession).toHaveBeenCalledTimes(1);
+
+    // 同一个框重复 start（嵌套/重入）不得重复刷微信。
+    await fire(handlers, "ui_prompt_start", { kind: "select" }, ctx);
+    expect(
+      replyTexts().filter((t) => t.includes("waiting on a TUI prompt")),
+    ).toHaveLength(1);
+
+    await fire(handlers, "ui_prompt_end", { kind: "select" }, ctx);
+    release({ cancelled: false });
+    await flushCommands();
+  });
+
+  it("替换只在排队时，旧会话的 TUI 框不发替换回执", async () => {
+    const { pi, commands, handlers, commandCtx, flushCommands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    // 捕获已派发但尚未进入 handler 的请求，与 TUI 偶然出现的框区分开。
+    const dispatch = vi.mocked(pi.sendUserMessage).getMockImplementation()!;
+    vi.mocked(pi.sendUserMessage).mockImplementation(() => {});
+    await bot().onMessageCb(makeMsg("/new"));
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+    await fire(handlers, "ui_prompt_start", { kind: "select", title: "Pick a model" }, ctx);
+    expect(commandCtx.newSession).not.toHaveBeenCalled();
+    expect(replyTexts().join("\n")).not.toContain("waiting on a TUI prompt");
+
+    await fire(handlers, "ui_prompt_end", { kind: "select" }, ctx);
+    dispatch(...vi.mocked(pi.sendUserMessage).mock.calls[0]);
+    await flushCommands();
+    expect(commandCtx.newSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("没有替换在飞时的 TUI 框不发微信回执（TUI 侧操作不刷屏）", async () => {
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    const before = replyTexts().length;
+
+    await fire(
+      handlers,
+      "ui_prompt_start",
+      { kind: "select", title: "Pick a model" },
+      ctx,
+    );
+
+    expect(replyTexts().length).toBe(before);
+    // 仍然留痕：可观测，但不打扰。
+    expect(
+      h.logCalls.some((c) => c.event === "tui prompt waiting for a human"),
     ).toBe(true);
   });
 });
@@ -3320,6 +3459,74 @@ describe("按工作目录自动连接（ADR-0019）", () => {
 
     expect(h.bots.length).toBe(0);
     expect(h.logCalls.some((c) => c.event === "auto-connect credentials probe failed")).toBe(true);
+  });
+});
+
+describe("会话替换审查回归", () => {
+  function holdReplaceResult() {
+    let resolve!: (value: { cancelled: boolean }) => void;
+    const promise = new Promise<{ cancelled: boolean }>((done) => { resolve = done; });
+    return { promise, resolve };
+  }
+  it.each([false, true])("/new 等待终端时暂存正文（取消=%s）", async (cancelled) => {
+    const { pi, handlers, commands, commandCtx, flushCommands } = makeFakePi();
+    const { ctx, setPath } = navigableCtx();
+    const result = holdReplaceResult();
+    commandCtx.newSession.mockReturnValue(result.promise);
+    await connect(pi, commands, ctx);
+    await bot().onMessageCb(makeMsg("/new"));
+    await fire(handlers, "ui_prompt_start", { kind: "confirm" }, ctx);
+    await bot().onMessageCb(makeMsg("等待中的新会话正文"));
+    const delivered = () => pi.sendUserMessage.mock.calls.filter((c: any[]) => c[1]?.deliverAs === "followUp");
+    expect(delivered()).toHaveLength(0);
+    await fire(handlers, "ui_prompt_end", { kind: "confirm" }, ctx);
+    result.resolve({ cancelled });
+    await flushCommands();
+    if (cancelled) {
+      expect(replyTexts().some((text) => text.includes("please resend them"))).toBe(true);
+      expect(delivered()).toHaveLength(0);
+    } else {
+      await fire(handlers, "session_shutdown", {}, ctx);
+      setPath(OTHER);
+      await fire(handlers, "session_start", {}, ctx);
+      expect(replyTexts().some((text) => text.includes("New session started"))).toBe(true);
+      expect(delivered()).toHaveLength(1);
+      expect(delivered()[0][0]).toContain("等待中的新会话正文");
+    }
+  });
+
+  it("确认框回执失败时保留两秒备用提醒", async () => {
+    mockFiles({ "wechat-roster.json": rosterFile([{ path: CURRENT, at: 200 }, { path: OTHER, at: 300 }]) });
+    const { pi, handlers, commands, commandCtx, flushCommands } = makeFakePi();
+    const { ctx } = navigableCtx();
+    const result = holdReplaceResult();
+    commandCtx.switchSession.mockReturnValue(result.promise);
+    await connect(pi, commands, ctx);
+    vi.useFakeTimers();
+    await bot().onMessageCb(makeMsg("/resume"));
+    await bot().onMessageCb(makeMsg("1"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(commandCtx.switchSession).toHaveBeenCalledWith(OTHER);
+    bot().reply.mockRejectedValueOnce(new Error("temporary send failure"));
+    await fire(handlers, "ui_prompt_start", { kind: "confirm" }, ctx);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(replyTexts().filter((text) => text.includes("waiting on a TUI prompt"))).toHaveLength(2);
+    expect(h.logCalls.some((call) => call.event === "tui prompt notice failed")).toBe(true);
+    result.resolve({ cancelled: true });
+    await flushCommands();
+  });
+
+  it("恢复目标目录不存在时回执失败而不打开 Pi 宿主选择器", async () => {
+    mockFiles({ "wechat-roster.json": rosterFile([{ path: CURRENT, at: 200 }, { path: OTHER, at: 300 }]) });
+    const { pi, commands, commandCtx, flushCommands } = makeFakePi();
+    const { ctx } = navigableCtx();
+    await connect(pi, commands, ctx);
+    await bot().onMessageCb(makeMsg("/resume"));
+    vi.mocked(stat).mockRejectedValueOnce(new Error("ENOENT: /proj"));
+    await bot().onMessageCb(makeMsg("1"));
+    await flushCommands();
+    expect(commandCtx.switchSession).not.toHaveBeenCalled();
+    expect(replyTexts().some((text) => text.includes("ENOENT: /proj"))).toBe(true);
   });
 });
 

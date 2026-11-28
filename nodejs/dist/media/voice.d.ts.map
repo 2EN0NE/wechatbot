@@ -1,0 +1,1 @@
+{"version":3,"file":"voice.d.ts","sourceRoot":"","sources":["../../src/media/voice.ts"],"names":[],"mappings":"AAAA,OAAO,KAAK,EAAE,MAAM,EAAE,MAAM,oBAAoB,CAAA;AAEhD,kEAAkE;AAClE,QAAA,MAAM,gBAAgB,QAAS,CAAA;AAoC/B;;;;;;;;;GASG;AACH,wBAAsB,SAAS,CAAC,OAAO,EAAE,MAAM,EAAE,MAAM,CAAC,EAAE,MAAM,GAAG,OAAO,CAAC,MAAM,GAAG,IAAI,CAAC,CAoBxF;AAED,OAAO,EAAE,gBAAgB,EAAE,CAAA"}

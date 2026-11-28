@@ -31,6 +31,10 @@ jobs:
       # 用 lockfile 确定性安装：npm 10 对 vitest 4 的 peer 集合会在全新解析时
       # 触发 arborist 崩溃（Cannot read properties of null (reading 'edgesOut')）
       - run: npm ci
+      # tsc 不会移除已删源码对应的旧文件，从空目录重建才能发现残留产物。
+      - name: Remove old SDK build output before rebuilding
+        if: matrix.os == 'ubuntu-latest'
+        run: rm -rf -- dist
       - run: >-
           npm run check -- --reporter=default --reporter=junit
           --outputFile.junit=test-results.xml
@@ -40,6 +44,18 @@ jobs:
           name: nodejs-tests-${{ matrix.os }}
           path: nodejs/test-results.xml
           retention-days: 7
+      # nodejs/dist 入库：`pi install git:...` 跑的是 `npm install --omit=dev`，
+      # 没有 tsc 可构建。产物与源码不一致 = 用户装到旧 SDK，
+      # 所以这里把「忘了重建产物」变成红灯（上面的 check 已构建）。
+      - name: Committed SDK build output is fresh
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: .
+        run: |
+          if [ -n "$(git status --porcelain -- nodejs/dist)" ]; then
+            git status --short -- nodejs/dist
+            echo "::error::nodejs/dist 与源码不一致，提交前重新构建并入库"
+            exit 1
+          fi
 
   pi-agent:
     name: pi-agent (${{ matrix.os }})

@@ -1,5 +1,9 @@
 node_modules/
 dist/
+# 例外：SDK 构建产物入库，让 `pi install git:...` 不需要构建工具链
+# （pi 对 git 源跑的是 `npm install --omit=dev`，没有 tsc；详见 AGENTS.md）
+!nodejs/dist/
+!nodejs/dist/**
 tmp/
 .DS_Store
 *.tsbuildinfo
@@ -13,6 +17,8 @@ package-lock.json
 .scratch/
 .pi/logs/
 .pi/extensions-data/
+# 本机目录级 Pi 工具预设，不入库
+/.agents/preset.jsonc
 # 会话级 todo 工具产物（按会话流水，不入库）
 .pi/todos/
 pi-agent/.pi/

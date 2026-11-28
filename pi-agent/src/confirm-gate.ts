@@ -33,7 +33,10 @@ export interface ConfirmGateApi {
 function readApi(): ConfirmGateApi | undefined {
 	const holder = globalThis as { __confirmGateApi?: unknown };
 	const candidate = holder.__confirmGateApi;
-	if (!candidate || typeof candidate !== "object") return undefined;
+	if (candidate === undefined) return undefined;
+	if (!candidate || typeof candidate !== "object") {
+		throw new TypeError("Invalid confirm-gate API");
+	}
 
 	// 鸭子类型校验：只认必需方法，避免读到旧版/残缺实现后 method is not a function。
 	const api = candidate as Partial<ConfirmGateApi>;
@@ -42,9 +45,14 @@ function readApi(): ConfirmGateApi | undefined {
 		typeof api.isArmed !== "function" ||
 		typeof api.arm !== "function"
 	) {
-		return undefined;
+		throw new TypeError("Invalid confirm-gate API");
 	}
 	return candidate as ConfirmGateApi;
+}
+
+/** 仅在上次状态探测确认接口未发布时为真，不把探测失败等同于缺失。 */
+export function confirmGateAbsent(): boolean {
+	return lastProbeAbsent;
 }
 
 /**
@@ -54,6 +62,7 @@ function readApi(): ConfirmGateApi | undefined {
  * 这里保留原始错误，让调用方能区分「没有许可」与「接口实现抛错」，避免给出错误的排查指引。
  */
 let lastProbeError: string | undefined;
+let lastProbeAbsent = false;
 
 export function confirmGateLastError(): string | undefined {
 	return lastProbeError;
@@ -61,8 +70,10 @@ export function confirmGateLastError(): string | undefined {
 
 /** 当前闸门模式。接口不可用统一归为 `off`（与 selector 无许可时的取值一致）。 */
 export function confirmGateMode(): ConfirmGateMode {
+	lastProbeAbsent = false;
 	try {
 		const api = readApi();
+		lastProbeAbsent = api === undefined;
 		// 接口缺失 / 无许可都是「确定的结论」：顺手清掉上一次探测的陈旧异常，
 		// 否则拒绝回执会把「没带 --unattended-confirm」误报成接口实现抛错（adr/0014 补充 4）。
 		if (!api || !api.hasLicense()) {

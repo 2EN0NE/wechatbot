@@ -23,7 +23,8 @@ Go module path 指向 `github.com/corespeed-io/wechatbot/golang`；crate `wechat
 只有这几处需要手改，改完按下面「验证」跑一遍：
 
 | 位置 | 字段 |
-|---|---|
+| - | - |
+| `package.json`（仓库根，git 安装入口） | `version` |
 | `nodejs/package.json` | `version` |
 | `nodejs/package-lock.json` | 顶部 `version` + `packages[""].version`（跑 `npm install --package-lock-only` 生成） |
 | `python/pyproject.toml` | `[project] version` |
@@ -31,6 +32,9 @@ Go module path 指向 `github.com/corespeed-io/wechatbot/golang`；crate `wechat
 | `pi-agent/package.json` | `version` |
 | `pi-agent/package-lock.json` | 同上（`npm install --package-lock-only`） |
 | `golang/` | 无版本文件，靠 tag `golang/vX.Y.Z` |
+
+**还有一步不能忘**：`nodejs/dist` 入库（git 安装靠它，见 AGENTS.md）。改完版本号若动了 `nodejs/src`，
+先 `cd nodejs && npm run build` 再把 `nodejs/dist` 一起提交；CI 会因此变红。
 
 **不要动**：`nodejs/src/protocol/types.ts`、`rust/src/protocol.rs`、`python/wechatbot/protocol.py`
 里的 `ILINK_PROTOCOL_CLIENT_VERSION` / `CHANNEL_VERSION`、`golang/internal/protocol/api.go` 的 `ChannelVersion`。

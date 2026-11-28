@@ -4,40 +4,46 @@ Pi 扩展——在 pi 里输入 `/wechat`，终端扫二维码，即可用微信
 
 ## 安装
 
-### 从 npm（推荐）
+**本仓不向 npm 发布。** registry 上的 `@wechatbot/pi-agent` 是上游 `corespeed-io/wechatbot` 的旧实现
+（0.1.3 的 `src/index.ts` 只有 346 行，**没有** `/new`、`/resume`、`/archive`，也没有远端豁免）。
+`pi install npm:@wechatbot/pi-agent` 或 `pi -e npm:@wechatbot/pi-agent` 装到的是那份代码，不是本仓——
+症状是微信里发 `/new`、`/resume` **毫无反应**（被当成普通文本交给模型）。
+
+### 从 git 安装（推荐：换机器 / 不想管构建）
 
 ```bash
-pi install npm:@wechatbot/pi-agent
+pi install git:github.com/2EN0NE/wechatbot
 ```
 
-装完即可，下次启动 pi 会话自动加载，输入 `/wechat` 开始。
+安装自己的 fork 时，把 `2EN0NE/wechatbot` 换成 fork 的所有者和仓库名。
 
-### 从 git
+仓库根的 `package.json` 就是 git 安装入口（`pi.extensions` 指向 `pi-agent/src/index.ts`），
+`nodejs/dist` 构建产物**已入库**，所以安装侧不需要 tsc——pi 对 git 源只跑
+`npm install --omit=dev --legacy-peer-deps`（而 npm 11 默认也不跑安装脚本）。
+这也是改 SDK 后必须同提交重建 `nodejs/dist` 的原因（CI 会查）。
+
+### 从本仓目录安装（开发用）
 
 ```bash
-pi install https://github.com/corespeed-io/wechatbot
+git clone <本仓地址> wechatbot && cd wechatbot
+(cd nodejs && npm ci)      # 安装依赖；prepare 钩子顺带构建 dist/
+(cd pi-agent && npm ci)    # file:../nodejs 链接到上一步构建出的 dist/
+
+pi install ./pi-agent      # 本地目录：pi 只加载，不复制、不装依赖
 ```
 
-### 快速试用（不安装）
+试用而不写入设置：
 
 ```bash
-pi -e npm:@wechatbot/pi-agent
+cd pi-agent && pi -e ./src/index.ts
 ```
 
-### 本地开发
+**不要只拷贝 `pi-agent/` 一个目录去用**（git 安装不属此列：它会把整个仓库 clone 下来）。
+它对 SDK 的依赖写的是 `file:../nodejs`，单独拷走会找不到同仓的 `nodejs/dist`，报错是
+`ERR_MODULE_NOT_FOUND .../nodejs/dist/index.js` 或 `TS2307`，看不出根因。
 
-```bash
-git clone https://github.com/corespeed-io/wechatbot
-cd wechatbot
-(cd nodejs && npm ci && npm run build)
-cd pi-agent && npm ci
-
-# 直接加载
-pi -e ./src/index.ts
-
-# 或复制到自动发现目录
-cp -r . ~/.pi/agent/extensions/wechat/
-```
+远端豁免有独立的前置条件，见下文[远端豁免](#远端豁免new-不被-tui-确认框拦住)。
+`ui_prompt_*` 等待回执需要 pi 1.6 或更新版本；旧版遇到第三方提示框时，微信侧不一定能收到提醒。
 
 ## 用法
 
@@ -111,7 +117,9 @@ pi 处理一个轮次时若超过阈值（默认 60 秒，可在 `/wechat-settin
   （`Q: …`、空行、`FINAL A: …`，各自单行截断：问题 120 字、回答 400 字），正文从回执下面开始；
   回执里的 `Q` 只保留你当时自己打的那段——桥注入的 `[wechat]` 前缀、时间行，以及 org 这类扩展
   追加在消息尾部的 `[tag]` 块（如 `[org]` 简报）都会被剔掉；目标会话读不到历史时只发前两行，不编造回执。
-  切换期间（含 pi 忙时等待）发来的消息会暂存到切换完成后再派发，超过 2 秒只提示一次「正在处理，空闲后自动切换」。
+  新建或切换期间收到的正文会暂存，交接回执送达后才发给目标会话；取消时请重发，桥不会把暂存正文发给旧会话。
+  切换保留两秒备用提醒：若终端确认提示没送达且终端仍在等待，备用提醒也会请你到终端操作。
+  恢复目标的工作目录已失效时，微信会收到失败回执，不会卡在 Pi 的目录选择器。
 - 桥自写的选项与回执**不做 markdown 清洗**（清洗会把 `1. 选项` 的序号当成 markdown 有序列表删掉，
   菜单就丢了可回复的编号）；只有模型正文在发送前过 `stripMarkdown`。
 - 微信里的命令、数字选项、选项提示与分隔提示都**不进 pi 对话历史**；选中当前会话只回执，不切换。
@@ -148,20 +156,34 @@ pi 处理一个轮次时若超过阈值（默认 60 秒，可在 `/wechat-settin
 桥通过「远端豁免」避免这一点：pi 以 `--unattended-confirm` 启动授予许可，桥在微信连接就绪时
 `arm("wechat")` 占用豁免，断开即释放；占用期间这些对话框按声明默认值自动放行。
 
-前置条件（两条都满足才生效）：
+前置条件（两条都满足才是「无需人值守」）：
 
-1. `@zenone/pi-selector` 等扩展已同步到 `~/.pi/agent/extensions/`（提供 `globalThis.__confirmGateApi`）；
+1. 装了提供 `globalThis.__confirmGateApi` 的扩展（如 `@zenone/pi-selector`）；桥**不依赖**该包，
+   只按鸭子类型读取。接口异常不影响微信连接，但会拒绝会话替换并给出诊断；
 2. pi 启动命令带 `--unattended-confirm`（写在 tmux 启动行 / 别名 / org `launchArgs` 里，不要每次手打）。
+
+三种环境的行为（[ADR-0024](docs/adr/0024-decouple-session-replace-from-confirm-gate.md)）：
+
+| 环境 | 行为 |
+| - | - |
+| 两条都满足（`armed`） | 确认框按默认值自动放行，`/new` 即时生效 |
+| 装了闸门但没带 flag | **明确拒绝回执**（有守卫，确有被拦风险）：`Cannot replace the session… Reason: exemption=off. Start pi with --unattended-confirm…` |
+| 根本没装闸门（`not-gated`） | 直接派发：会弹框的守卫也依赖同一个包，包不在则框不在。若真有第三方守卫弹框，微信会收到 `Session change is waiting on a TUI prompt: …`，去终端按一下即可 |
+
+第一种是「无人值守」，第三种是「有人顺手按一下也行」——不再因为没装闸门就永久不可用。
 
 自查与行为：
 
 - pi 终端 `/unattended status` → `armed`（微信连接中）/ `licensed-idle`（有许可未连接）/ `off`（未授权）；
-- 微信 `/status` 追加一行 `Exemption: armed | licensed-idle | off`；
-- 未生效时微信 `/new` **直接回执拒绝并说明原因**（不再挂起），`/compact`、`stop`、普通消息不受影响；
-- 占用期间这是**全进程**行为：终端里人工操作 selector 也被自动放行；`/unattended disarm` 可立刻恢复。
+  **命令不存在**说明闸门扩展根本没装（此时不应再传 `--unattended-confirm`，pi 会以
+  `Unknown option: --unattended-confirm` 拒绝启动——flag 由闸门扩展注册）；
+- 微信 `/status` 的 `Exemption:` 行四档：`armed` / `licensed-idle` / `off`（装了没授权）/
+  `not-gated`（没装闸门）；有框在等人按时会再追加 `TUI prompt: waiting (<kind>)`；
+- 占用期间这是**全进程**行为：终端里人工操作 selector 也被自动放行（`/unattended disarm` 可立刻恢复）。
 
 日志（`~/.pi/logs/wechat_<YYYYMMDD>.log`）关键行：`confirm gate armed` / `confirm gate disarmed` /
-`confirm gate disarm failed` / `new session refused — unattended exemption not armed` /
+`confirm gate disarm failed` / `session replace allowed — no confirm gate in this process`（无闸门放行）/
+`tui prompt waiting for a human`（框出现，需人按）/ `session replace refused — unattended exemption not armed` /
 `session replace dispatched`（已受理）/ `internal command unavailable — refusing session replace` /
 `session replace cancelled by extension` / `internal session command invoked without a live WeChat request`（残留请求被丢弃）。
 

@@ -33,7 +33,9 @@
 - 子包版本线已重置为 `0.1.0`；此前的子包版本不构成兼容承诺。发版要改哪几处、怎么验，见 [`.pi/skills/publish/SKILL.md`](.pi/skills/publish/SKILL.md)。
 - **协议自称与包版本解耦**：`ILINK_PROTOCOL_CLIENT_VERSION` / `ChannelVersion` 是发给 iLink 网关的值，不随包版本变；改它属协议侧决策，需真机验证。
 - 子包 tag 必须带前缀（`node-v*` / `py-v*` / `pi-agent-v*` / `golang/v*`）；裸 `vX.Y.Z` 只用于仓库级 release。发布工作流要求同名非空 CHANGELOG 段落，不覆盖既有 release。
-- 桥对 SDK 的依赖是 `file:../nodejs`（同仓源码）；本地和 CI 都先构建 `nodejs/`，再在 `pi-agent/` 运行 `npm ci`，依赖链接到同仓构建产物。
+- 桥对 SDK 的依赖是 `file:../nodejs`（同仓源码）；本地和 CI 都先构建 `nodejs/`，再在 `pi-agent/` 运行 `npm ci`，依赖链接到同仓构建产物。`nodejs` 的 `prepare` 钩子（`scripts/prepare-build.mjs`）会在 `npm ci`／`npm install` 时自动构建 `dist/`；没有工具链但 `dist/` 已存在时跳过（git 安装就靠这条）。契约由 `nodejs/tests/packaging.test.ts` 兑底。两个包都标了 `private: true`，但** npm 11 对非 workspace 目录不强制**它——别靠它防误发布。
+- **`nodejs/dist` 入库**（`.gitignore` 对它有显式例外）：`pi install git:...` 会在 clone 出的目录跑 `npm install --omit=dev`，没有 tsc 可构建（而且 npm 11 的 allowScripts 门禁默认不跑安装脚本）。改了 `nodejs/src` 必须在**同一提交**里重建 `nodejs/dist`——CI 用 `git status --porcelain -- nodejs/dist` 把「忘了重建」变成红灯。
+- **仓库根 `package.json` 是 git 安装入口**：`pi` 清单指向 `pi-agent/src/index.ts`，`dependencies`／`peerDependencies` 必须与 `pi-agent/package.json` 一致（漏一个就会装出一个起不来的桥）；由 `pi-agent/test/packaging.test.ts` 兑底。根清单不写 `devDependencies`（`--omit=dev` 下不会装，写了等于骗人）。
 
 ## pi 扩展开发注意
 

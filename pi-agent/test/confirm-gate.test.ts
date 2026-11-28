@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	armConfirmGate,
+	confirmGateAbsent,
 	confirmGateLastError,
 	confirmGateMode,
 } from "../src/confirm-gate.js";
@@ -21,9 +22,22 @@ describe("远端豁免弱桥接（ADR-0014）", () => {
     expect(armConfirmGate()).toBeUndefined();
   });
 
-  it("形状不符（缺必需方法）→ 视为不可用", () => {
+  // ADR-0024：会话替换的放行判定看「接口在不在」，而不是只看 mode——mode 把
+  // 「没装闸门」与「装了没授权」折叠成同一个 off，而二者风险完全不同。
+  it("接口存在性与 mode 可区分：off + 无接口 ≠ off + 有接口", () => {
+    expect(confirmGateMode()).toBe("off");
+    expect(confirmGateAbsent()).toBe(true);
+
+    installApi({ hasLicense: () => false, isArmed: () => false, arm: vi.fn() });
+    expect(confirmGateMode()).toBe("off");
+    expect(confirmGateAbsent()).toBe(false);
+  });
+
+  it("残缺接口不可用，但不能当成缺失放行", () => {
     installApi({ isArmed: () => true });
     expect(confirmGateMode()).toBe("off");
+    expect(confirmGateAbsent()).toBe(false);
+    expect(confirmGateLastError()).toBe("Invalid confirm-gate API");
     expect(armConfirmGate()).toBeUndefined();
   });
 

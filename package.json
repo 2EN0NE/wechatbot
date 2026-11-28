@@ -1,0 +1,18 @@
+{
+  "name": "wechatbot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pi 扩展的 git 安装入口：`pi install git:github.com/<owner>/wechatbot`。真正的实现在 pi-agent/ 与 nodejs/",
+  "type": "module",
+  "pi": {
+    "extensions": ["./pi-agent/src/index.ts"]
+  },
+  "dependencies": {
+    "@wechatbot/wechatbot": "file:./nodejs",
+    "qrcode-terminal": "^0.12.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  }
+}

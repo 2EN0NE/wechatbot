@@ -1,7 +1,7 @@
 # 14 — 远端豁免接入：`/new` 不再被 TUI 确认框拦住
 
 - Status: accepted
-- 状态：**已接受**（2026-10-27）
+- 状态：**已接受**（2026-10-27）；**D3 的前半句已被 [ADR-0024](0024-decouple-session-replace-from-confirm-gate.md) 推翻**（2026-11-28）
 - 相关：nano-pi-agent-creator `docs/adr/0068-remote-mode-confirm-exemption-cwd-scoped.md`（机制与接口）、permission-gate 外部确认 ADR-0028（弱桥接形态先例）、本仓库 `adr/0004`（`/new` 依赖 `ctx.newSession()`）、`adr/0007`（命令穿透）
 
 ## 背景
@@ -40,6 +40,12 @@ fail-soft：接口缺失、形状不符、无许可、`arm()` 被拒 → 一律 
 自检放在发送 "Starting a new session…" **之前**：`confirmGateMode() !== "armed"` → 回执
 「TUI 确认框会拦住，需 `--unattended-confirm`」，不调用 `ctx.newSession()`。
 理由：挂起对用户表现为「发了 /new 没反应」，比明确拒绝更差。
+
+> **已被 [ADR-0024](0024-decouple-session-replace-from-confirm-gate.md) 修正**（2026-11-28）：
+> 「拒绝」只保留给「闸门接口存在但未 armed」这一种真实风险。接口根本不存在时，
+> 会弹框的守卫也加载不了（它们向同一个包 import），因此放行派发，改用 pi 的
+> `ui_prompt_start/end` 事件观测——框真的出现时给微信回执，而不是事先拒绝。
+> 拒绝时仍然不调用 `ctx.newSession()`，这一半不变。
 
 ### D4 处理 `newSession()` 的 `{cancelled}`
 

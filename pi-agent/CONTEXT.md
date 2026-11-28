@@ -149,4 +149,7 @@ _Avoid_: auto-confirm, skip-all, yolo mode
 **Confirm gate（确认闸门）**：
 selector 暴露的通道无关弱桥接 `globalThis.__confirmGateApi`（`hasLicense` / `isArmed` / `arm`）。
 本仓库只读它判断「现在能不能安全地发起 `/new`」，不依赖 `@zenone/pi-selector` 包。
+确认接口未发布（`confirmGateAbsent`）才允许无闸门替换；已发布的接口必须是 `armed`，
+探测异常不视为缺失。无闸门时，改由 pi 的 `ui_prompt_start/end` 观测第三方守卫是否弹框
+（[ADR-0024](docs/adr/0024-decouple-session-replace-from-confirm-gate.md)）。
 _Avoid_: selector API, dialog hook

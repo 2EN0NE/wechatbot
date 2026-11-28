@@ -1,6 +1,7 @@
 {
   "name": "@wechatbot/pi-agent",
   "version": "0.1.0",
+  "private": true,
   "description": "Pi 扩展——输入 /wechat、扫二维码，即可用微信与 Pi 对话",
   "type": "module",
   "scripts": {
