@@ -20,6 +20,31 @@ export interface SessionMenuEntry {
   current: boolean;
 }
 
+/**
+ * 会话展示名用的「干净首句」：剥掉我们（以及 skill 注入）加在首条用户消息前面的前缀。
+ *
+ * 真机踩到过：会话首条消息是 `[wechat] [2026-12-03 00:38:30 +08:00] hi`——
+ * `[wechat]` 是转发前缀、方括号时间戳是时间注入，于是名单里那条会话的名字永远是
+ * `[wechat] [2026-12-03 00:`（24 字截断），用户根本认不出是哪个会话。
+ * skill 注入的 `<skill …>…</skill>` 同理：名字变成 `<skill name="grill-me" I`。
+ *
+ * 只剥**前缀**，正文一字不动；剥完若是空串，调用方退到文件名。
+ */
+export function cleanSessionLabel(first: string): string {
+  let text = first.trim();
+  for (let i = 0; i < 4; i += 1) {
+    const next = text
+      .replace(/^<skill\b[^>]*>[\s\S]*?<\/skill>\s*/i, "")
+      .replace(/^\[wechat\]\s*/i, "")
+      .replace(/^\[\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?(?:\s*[+-]\d{2}:\d{2})?\]\s*/, "")
+      .trim();
+    if (next === text) break;
+    text = next;
+    if (!text) break;
+  }
+  return text;
+}
+
 export function formatVisitedAt(at: number): string {
   if (!at) return "未知时间";
   const date = new Date(at);
@@ -34,10 +59,21 @@ function entryLine(entry: SessionMenuEntry): string {
   return `${entry.number}. ${entry.label}${current} · ${formatVisitedAt(entry.lastVisitedAt)} · ${entry.messageCount} 条记录`;
 }
 
-export function buildResumeMenu(entries: ReadonlyArray<SessionMenuEntry>): string {
+/**
+ * `/resume` 菜单。`expired` > 0 时在底部补一行过期淘汰脚注（ADR-0025 D6）：
+ * 措辞必须点明「可用 /history 找回」，否则用户会以为会话被删了。
+ * 脚注只在该进程内确实移出过会话后出现一次，由调用方清零。
+ */
+export function buildResumeMenu(
+  entries: ReadonlyArray<SessionMenuEntry>,
+  expired: number = 0,
+): string {
   const lines = ["可恢复的会话（回复数字选择，其它回复按普通对话处理）："];
   for (const entry of entries) lines.push(entryLine(entry));
   if (entries.length === 0) lines.push("（名单为空）");
+  if (expired > 0) {
+    lines.push(`已清理 ${expired} 条长期未用会话（可用 /history 找回）。`);
+  }
   return lines.join("\n");
 }
 

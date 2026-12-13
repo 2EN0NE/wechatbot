@@ -3,7 +3,7 @@ import { mkdtemp, chmod, mkdir, readdir, readFile, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRosterStore } from "../src/roster-store.js";
-import { addSession, markEnabled } from "../src/roster.js";
+import { addSession, archiveSession, markEnabled } from "../src/roster.js";
 
 async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), "roster-store-"));
@@ -36,6 +36,33 @@ describe("名单持久化（ADR-0018 / ADR-0019）", () => {
       expect(reopened.workspace("/proj/a").sessions.map((s) => s.path)).toEqual(["/s/a"]);
       expect(reopened.workspace("/proj/b").enabled).toBe(true);
       expect(reopened.workspace("/proj/c").enabled).toBe(false);
+    });
+  });
+
+  it("重启后 `lastVisitedAt` / `messageCount` / `archived` / `pendingDestination` 一字不差", async () => {
+    // 过期淘汰的判据就是 `lastVisitedAt`（ADR-0025 D2）：如果它在落盘时被降级成秒、
+    // 丢了或被改名，重启后**每一条**会话都会被判死在很久以前——而且在内存里看不出来。
+    await withTempDir(async (dir) => {
+      const path = join(dir, "wechat-roster.json");
+      const store = createRosterStore(path);
+      await store.load();
+      const at = Date.UTC(2026, 11, 12, 16, 39, 26, 961);
+      store.update("/proj", (roster) => {
+        let next = addSession(roster, { ...session("/s/a", at), messageCount: 7 }).roster;
+        next = addSession(next, session("/s/b", at - 1000)).roster;
+        next = { ...next, pendingDestination: true };
+        return archiveSession(next, "/s/b").roster;
+      });
+      await store.flush();
+
+      const reopened = createRosterStore(path);
+      await reopened.load();
+      const roster = reopened.workspace("/proj");
+      expect(roster.sessions).toEqual([
+        { path: "/s/a", label: "/s/a", lastVisitedAt: at, messageCount: 7 },
+      ]);
+      expect(roster.archived).toEqual(["/s/b"]);
+      expect(roster.pendingDestination).toBe(true);
     });
   });
 

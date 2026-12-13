@@ -1,7 +1,8 @@
 /**
  * 配置持久化（IO 层）。
  *
- * 用户级：~/.pi/agent/wechatbot.json（getAgentDir() 尊重 PI_AGENT_DIR 覆盖）
+ * 用户级：~/.pi/agent/wechatbot.json（getAgentDir() 尊重 PI_CODING_AGENT_DIR 覆盖；
+ * 不是 PI_AGENT_DIR——pi 的 ENV_AGENT_DIR 由 APP_NAME 拼出，写错变量会静默读 ~/.pi/agent）
  * 项目级：<cwd>/.pi/wechatbot.json（CONFIG_DIR_NAME 尊重 rebrand）
  */
 import { readFile, writeFile, mkdir } from "node:fs/promises";

@@ -10,6 +10,7 @@ import {
   buildHistoryUnavailable,
   buildResumeMenu,
   buildSwitchSeparator,
+  cleanSessionLabel,
   formatVisitedAt,
 } from "../src/session-menu.js";
 
@@ -24,6 +25,15 @@ describe("会话菜单文案（ADR-0018 / 0021）", () => {
     expect(text.split("\n")[2]).toContain("未知时间");
     // 口径是「条记录」不是「轮对话」。
     expect(text).not.toContain("轮对话");
+  });
+
+  it("过期淘汰脚注只在确实移出过会话时出现，并指路 /history（ADR-0025 D6）", () => {
+    const entries = [{ number: 1, label: "修登录", lastVisitedAt: 0, messageCount: 1, current: true }];
+    const none = buildResumeMenu(entries);
+    expect(none).not.toContain("已清理");
+    const footnote = buildResumeMenu(entries, 2);
+    expect(footnote).toContain("已清理 2 条长期未用会话");
+    expect(footnote).toContain("/history");
   });
 
   it("恢复列表的序号不会被 markdown 清洗吃掉", () => {
@@ -138,5 +148,32 @@ describe("/history 菜单文案（ADR-0022）", () => {
     expect(buildSwitchSeparator("信用卡额度")).toBe(
       `${SWITCH_SEPARATOR}\n已切换到：信用卡额度`,
     );
+  });
+});
+
+describe("会话展示名剥前缀（真机踩坑：名单里全是 [wechat] [2026-…）", () => {
+  it("剥掉转发前缀与方括号时间戳", () => {
+    expect(cleanSessionLabel("[wechat] [2026-12-03 00:38:30 +08:00] hi")).toBe("hi");
+  });
+
+  it("两层前缀叠加也剥干净（顺序不定）", () => {
+    expect(cleanSessionLabel("[2026-12-03 00:38] [wechat] 正文在最后")).toBe("正文在最后");
+  });
+
+  it("剥掉 skill 注入块，保留真正的正文", () => {
+    const first = `<skill name="grill-me" location="/x/SKILL.md">\nReferences…\n</skill>\n\n我希望当前cwd作为微信主 Agent`;
+    expect(cleanSessionLabel(first)).toBe("我希望当前cwd作为微信主 Agent");
+  });
+
+  it("只有前缀没有正文时返回空串（调用方退到文件名）", () => {
+    expect(cleanSessionLabel("[wechat] [2026-12-03 00:38:30 +08:00]")).toBe("");
+  });
+
+  it("普通首条消息一字不动", () => {
+    expect(cleanSessionLabel("  帮我修一下登录  ")).toBe("帮我修一下登录");
+  });
+
+  it("不碰正文里出现的同名标记（只剥前缀）", () => {
+    expect(cleanSessionLabel("讨论 [wechat] 前缀该怎么剥")).toBe("讨论 [wechat] 前缀该怎么剥");
   });
 });

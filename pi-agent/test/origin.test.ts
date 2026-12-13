@@ -42,6 +42,18 @@ describe("bridgeNotices 文案", () => {
     );
   });
 
+  it("未送达超限话术按 /refresh 是否可用给路径", () => {
+    const on = bridgeNotices.undeliveredOverflow(3, true);
+    expect(on.startsWith("[bridge] ")).toBe(true);
+    expect(on).toContain("还有 3 条较早的未送达回复未发送");
+    expect(on).toContain("再发 /refresh");
+    expect(on).toContain("在微信里发一句话");
+    // 关掉 /refresh 后不能再引导用户去敲它（只会得到「未在微信端启用」）。
+    const off = bridgeNotices.undeliveredOverflow(3, false);
+    expect(off).not.toContain("/refresh");
+    expect(off).toContain("在微信里发一句话");
+  });
+
   it("积压超限话术说明条数、上限与去处", () => {
     const text = bridgeNotices.backlogOverflow(25, 7200, 20);
     expect(text.startsWith("[bridge] ")).toBe(true);

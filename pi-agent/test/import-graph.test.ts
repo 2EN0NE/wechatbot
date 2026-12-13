@@ -139,6 +139,7 @@ describe("架构不变量：src 内相对 import 无环", () => {
       "src/message-groups.ts",
       "src/bridge-state.ts",
       "src/roster.ts",
+      "src/undelivered.ts",
       "src/session-menu.ts",
       "src/wechat-options.ts",
     ];

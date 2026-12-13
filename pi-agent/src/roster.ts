@@ -244,3 +244,66 @@ export function markEnabled(roster: WorkspaceRoster, enabled = true): WorkspaceR
 export function setPendingDestination(roster: WorkspaceRoster, pending: boolean): WorkspaceRoster {
   return roster.pendingDestination === pending ? roster : { ...roster, pendingDestination: pending };
 }
+
+// ── 过期淘汰（ADR-0025）───────────────────────────────────
+
+export interface ExpireInput {
+  /**
+   * path → 最近活跃时间（毫秒）。调用方传 `max(最近访问, 会话文件 mtime)`；
+   * 读不到 mtime 的 path **不要**放进来，这里会退回 `lastVisitedAt`，
+   * 而不是把 IO 失败当成「从未活跃」。
+   */
+  lastActiveAt: ReadonlyMap<string, number>;
+  now: number;
+  /** 窗口（天）。`0` = 关闭，一条也不动。 */
+  ttlDays: number;
+  /** 当前 pi 会话：永远不清除。 */
+  currentPath?: string;
+}
+
+export interface ExpireResult {
+  /** 无变化时返回**原对象**（roster-store 靠身份判定要不要写盘）。 */
+  roster: WorkspaceRoster;
+  /** 被移出的会话，按名单顺序；调用方用它打日志与菜单脚注。 */
+  removed: RosterSession[];
+}
+
+export const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+/**
+ * 把长期未活跃的会话移出微信可恢复名单：不删会话、不进 `archived`、不动其它字段。
+ * 判据是「最近活跃」而不是「最近访问」——本地打开会话也算活跃（ADR-0025 D2）。
+ */
+export function expireSessions(
+  roster: WorkspaceRoster,
+  input: ExpireInput,
+): ExpireResult {
+  if (!(input.ttlDays > 0) || roster.sessions.length === 0) {
+    return { roster, removed: [] };
+  }
+  const cutoff = input.now - input.ttlDays * MS_PER_DAY;
+  const kept: RosterSession[] = [];
+  const removed: RosterSession[] = [];
+  for (const session of roster.sessions) {
+    // 当前会话永远不清：与检索挤位同一戒律，不能抽掉脚下地板。
+    if (session.path === input.currentPath) {
+      kept.push(session);
+      continue;
+    }
+    const mtime = input.lastActiveAt.get(session.path);
+    const activeAt =
+      typeof mtime === "number" && Number.isFinite(mtime)
+        ? Math.max(session.lastVisitedAt, mtime)
+        : session.lastVisitedAt;
+    // 活跃时间未知（0 / 负数 / 非有限数）一律保留：宁可少清，也不把「不知道」当成「很久以前」。
+    // 老版本写下的名单、以及没带访问时间的条目都会落到这一支。
+    if (!Number.isFinite(activeAt) || activeAt <= 0) {
+      kept.push(session);
+      continue;
+    }
+    if (activeAt < cutoff) removed.push(session);
+    else kept.push(session);
+  }
+  if (removed.length === 0) return { roster, removed };
+  return { roster: { ...roster, sessions: kept }, removed };
+}

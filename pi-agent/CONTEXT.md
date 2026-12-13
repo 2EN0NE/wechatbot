@@ -33,7 +33,7 @@ _Avoid_: stuck, hang, frozen
 _Avoid_: wall-clock timeout, deadline, watchdog
 
 **微信可恢复列表**：
-微信端允许通过 `/resume` 切入的 pi 会话列表，最多五个，当前会话在列表中时也占一个名额。它不是 pi 的全局会话历史，也不是轮次队列。
+微信端允许通过 `/resume` 切入的 pi 会话列表，最多五个，当前会话在列表中时也占一个名额。它不是 pi 的全局会话历史，也不是轮次队列。长期未活跃的会话会被过期淘汰移出（[ADR-0025](docs/adr/0025-wechat-roster-expiry.md)）。
 
 **Archive（会话归档）**：
 将当前会话从微信可恢复列表移除，使它不能再从该列表选回；不删除 pi 原始会话及其历史。与离线积压转存无关。
@@ -48,6 +48,10 @@ _Avoid_: 全文搜索, 搜索历史消息
 **挤位（Eviction）**：
 名单满 5 个时，为了让检索切入的目标能入列，把「最久未访问且不是当前会话」的一条从名单里顶掉。这是**检索切入特有的例外**，不改变「`/new` 满额不自动淘汰」的原则；被挤掉的会话退出微信可恢复名单（pi 原始会话与历史仍在），且同样不进 `archived`，仍可被之后的检索再次纳入。
 _Avoid_: 淘汰（仅作「不自动淘汰」原则的引用时除外）, 挤出名单
+
+**过期淘汰（Expiry）**：
+把长期未活跃的会话从微信可恢复列表移除，腾出名额；不删除 pi 会话文件与历史，也不进归档，之后仍可由 `/history` 检索回来。判据是 `max(最近访问, 会话文件 mtime)`——本地打开会话也算活跃；菜单排序仍按**最近访问**，这个判据只用于淘汰（[ADR-0025](docs/adr/0025-wechat-roster-expiry.md)）。
+_Avoid_: 清扫、清理（指交互动作时可说「清理名单」，指机制时用过期淘汰）、自动归档
 
 **命中片段（Snippet）**：
 会话检索候选行下方那句 ≤30 字的原文摘录，取首个命中处前后，用来解释「为什么它被搜出来」。它只发给发起检索的同一个微信用户，不写入日志。
@@ -70,15 +74,15 @@ _Avoid_: 欢迎语, 开场白
 _Avoid_: forward, proxy, relay
 
 **Native command（原生命令）**：
-桥针对 pi 原生能力重实现、可在微信端直接执行的命令：stop/esc、compact、reload、new、status、help，以及会话导航的 resume / archive（[ADR-0018](docs/adr/0018-wechat-session-navigation.md)）。`/reload` 经内部命令代理到 pi 的 `ctx.reload()`（[ADR-0007](docs/adr/0007-command-passthrough.md) 事后补充），不是把该文本送给模型。
+桥针对 pi 原生能力重实现、可在微信端直接执行的命令：stop/esc、compact、reload、new、status、help、把未送达回复补发出来的 refresh（[ADR-0026](docs/adr/0026-undelivered-reply-catchup.md)），以及会话导航的 resume / archive / history（[ADR-0018](docs/adr/0018-wechat-session-navigation.md)）。`/reload` 经内部命令代理到 pi 的 `ctx.reload()`（[ADR-0007](docs/adr/0007-command-passthrough.md) 事后补充），不是把该文本送给模型。
 _Avoid_: builtin command, bridge command
 
 **Exempt command（豁免命令）**：
-始终可用、不可在 `/wechat-setting` 中关闭的桥命令：stop/esc、compact、new。
+始终可用、不可在 `/wechat-setting` 中关闭的桥命令：stop/esc、compact、reload、new、resume、archive、history，共七条（[ADR-0007 事后补充](docs/adr/0007-command-passthrough.md)；以代码 `exempt: true` 为准）。
 _Avoid_: always-on, protected command
 
 **Setting（设置）**：
-`/wechat-setting` 面板中可配置的**非命令**项（当前仅「不活跃超时」阈值）。只在面板里配置，不作为微信端命令输入；与 Command 相对。
+`/wechat-setting` 面板中可配置的**非命令**项：不活跃超时阈值、名单过期淘汰窗口（`rosterTtlDays`，0 = 关闭）。只在面板里配置，不作为微信端命令输入；与 Command 相对。
 _Avoid_: option, preference, config item
 
 **Welcome message（欢迎语）**：
@@ -117,8 +121,8 @@ _Avoid_: merged message, 分段消息（「归组」是上位概念，见 Groupi
 一次平台拉取结果中的报文交付集合。一个投递批次可包含多个逻辑消息；同一拆包批次也可横跨相邻投递批次。
 
 **Backlog（离线积压）**：
-桥未连接期间平台保留、重连后（含会话过期重登清空游标）一次投回的历史报文。在时间上与实时消息可区分（报文创建时间远早于当前）。
-_Avoid_: 补发, 漏消息, 历史消息
+桥未连接期间平台保留、重连后（含会话过期重登清空游标）一次投回的历史报文。在时间上与实时消息可区分（报文创建时间远早于当前）。与「补发（Catch-up）」不是一件事：后者是把未送达的模型正文送出站（[ADR-0026](docs/adr/0026-undelivered-reply-catchup.md)），前者是入站重投。
+_Avoid_: 补发（指 Backlog 重投时；未送达补发见 Catch-up）, 漏消息, 历史消息
 
 **Grouping（归组）**：
 把「入站报文」映射成「逻辑消息」的那一步，是 Split batch 与 Backlog 两个判据的共同上位概念（代码里的 `InboundGroups` / `GroupedMessage`）。它**不是**一条语义捷径——不允许在这里做任何「合并成一条回复」的妥协，那由 Split batch 判据单独决定。
@@ -145,6 +149,18 @@ pi 以 `--unattended-confirm` 启动授予许可后，远端通道（微信桥�
 生效期间 selector 的确认对话框不弹框，改按调用点声明的默认值放行（未声明则取消）。
 通道断开即 `disarm()`，立刻恢复人工确认。
 _Avoid_: auto-confirm, skip-all, yolo mode
+
+**未送达回复（Undelivered reply）**：
+模型在某个轮次里产出的最后一条正文，但那个轮次不是由微信入站派生的（委派结果回流、其他扩展唤醒等）。桥会先尝试主动推送；推不成功才进入待补发队列。身份由 pi 会话条目的 id 界定，不另存正文副本。
+_Avoid_: 丢失的消息、漏发的消息、未读消息
+
+**主动推送（Push）**：
+未送达回复产生后，桥不经用户任何操作、直接用缓存的 `context_token` 把它送到微信（[ADR-0026](docs/adr/0026-undelivered-reply-catchup.md)）。推不成功即转为待补发。
+_Avoid_: 主动发消息、定时推送（没有定时器）
+
+**补发（Catch-up）**：
+把**推送失败**的未送达回复按时间顺序送到微信，触发点是任一入站报文处理之前，或用户发 `/refresh`。它不是某条逻辑消息的回复，因此不受「回复数 = 逻辑消息数」约束。
+_Avoid_: 重发、重播、补推
 
 **Confirm gate（确认闸门）**：
 selector 暴露的通道无关弱桥接 `globalThis.__confirmGateApi`（`hasLicense` / `isArmed` / `arm`）。

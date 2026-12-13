@@ -14,12 +14,13 @@ vi.mock("node:fs/promises", () => ({
 import {
   loadUser,
   loadProject,
+  loadConfigs,
   saveUser,
   saveProject,
   userConfigPath,
   projectConfigPath,
 } from "../src/config-store.js";
-import { defaultUserConfig } from "../src/settings.js";
+import { defaultUserConfig, effectiveRosterTtlDays } from "../src/settings.js";
 
 beforeEach(() => {
   vi.mocked(readFile).mockReset();
@@ -75,7 +76,8 @@ describe("loadUser", () => {
     );
     await expect(loadUser()).resolves.toEqual({
       timeoutSeconds: 300,
-      commands: { help: "on" },
+      rosterTtlDays: 7,
+      commands: { help: "on", refresh: "on" },
     });
   });
 });
@@ -98,13 +100,29 @@ describe("saveUser", () => {
   it("mkdir 父目录并以 pretty JSON 写入", async () => {
     vi.mocked(mkdir).mockResolvedValue(undefined as any);
     vi.mocked(writeFile).mockResolvedValue(undefined as any);
-    await saveUser({ timeoutSeconds: 120, commands: { status: "on" } });
+    await saveUser({ timeoutSeconds: 120, rosterTtlDays: 7, commands: { status: "on" } });
     expect(mkdir).toHaveBeenCalledWith("/fake/agent", { recursive: true });
     expect(writeFile).toHaveBeenCalledWith(
       "/fake/agent/wechatbot.json",
-      `${JSON.stringify({ timeoutSeconds: 120, commands: { status: "on" } }, null, 2)}\n`,
+      `${JSON.stringify({ timeoutSeconds: 120, rosterTtlDays: 7, commands: { status: "on" } }, null, 2)}\n`,
       "utf-8",
     );
+  });
+});
+
+describe("saveUser：`0` 是合法值，不能被当假值丢掉", () => {
+  it("rosterTtlDays = 0（关闭过期淘汰）原样写进文件，读回仍是 0 而不是默认 7", async () => {
+    vi.mocked(mkdir).mockResolvedValue(undefined as any);
+    vi.mocked(writeFile).mockResolvedValue(undefined as any);
+    await saveUser({ timeoutSeconds: 120, rosterTtlDays: 0, commands: {} });
+    const payload = vi.mocked(writeFile).mock.calls.at(-1)![1] as string;
+    expect(payload).toContain('"rosterTtlDays": 0');
+
+    // 读回：0 必须活过 normalize（`if (ttl)` 这种写法会把它变成默认 7）。
+    vi.mocked(readFile).mockResolvedValue(payload as any);
+    const loaded = await loadConfigs("/proj");
+    expect(loaded.user.rosterTtlDays).toBe(0);
+    expect(effectiveRosterTtlDays(loaded.user, loaded.project)).toBe(0);
   });
 });
 

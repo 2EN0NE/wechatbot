@@ -10,11 +10,12 @@
  * 扩展命令用告警色并在 footer 提示风险。
  */
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import type {
-  UserConfig,
-  ProjectConfig,
-  Switch,
-  ProjectSwitch,
+import {
+  effectiveRosterTtlDays,
+  type UserConfig,
+  type ProjectConfig,
+  type Switch,
+  type ProjectSwitch,
 } from "./settings.js";
 
 export type CommandSource = "native" | "skill" | "prompt" | "extension";
@@ -37,6 +38,99 @@ export const TIMEOUT_ITEM_ID = "__timeout";
 /** 不活跃超时可选值（秒），Enter 循环切换。 */
 export const TIMEOUT_PRESETS = [60, 120, 180, 300, 600, 900] as const;
 
+/** 设置区里「过期淘汰窗口」项的 id（ADR-0025）。 */
+export const ROSTER_TTL_ITEM_ID = "__roster_ttl";
+
+/** 过期淘汰窗口可选值（天）；`0` = 关闭。 */
+export const ROSTER_TTL_PRESETS = [3, 7, 14, 30, 0] as const;
+
+/** 在预设序列里找下一个值：`-1`（当前值不在预设里）落到第一个。 */
+function nextPreset<T extends number>(presets: readonly T[], current: number): T {
+  const idx = presets.indexOf(current as T);
+  return presets[(idx + 1) % presets.length]!;
+}
+
+/** 不活跃超时设置项：用户级循环预设，项目级在两端回「继承用户级」。 */
+export const timeoutSettingSpec: PanelSettingSpec = {
+  state(scope, user, project) {
+    const inherited = scope === "project" && project.timeoutSeconds === undefined;
+    const secs = inherited || scope === "user"
+      ? user.timeoutSeconds
+      : project.timeoutSeconds!;
+    return inherited
+      ? { text: `[继承 ${secs}s]`, tone: "muted" }
+      : { text: `[${secs}s ]`, tone: "success" };
+  },
+  cycle(scope, user, project) {
+    if (scope === "user") {
+      user.timeoutSeconds = nextPreset(TIMEOUT_PRESETS, user.timeoutSeconds);
+      return;
+    }
+    const cur = project.timeoutSeconds;
+    if (cur === undefined) {
+      project.timeoutSeconds = TIMEOUT_PRESETS[0];
+      return;
+    }
+    if (cur === TIMEOUT_PRESETS[TIMEOUT_PRESETS.length - 1]) {
+      delete project.timeoutSeconds; // 回到继承用户级
+      return;
+    }
+    project.timeoutSeconds = nextPreset(TIMEOUT_PRESETS, cur);
+  },
+};
+
+/** 过期淘汰窗口设置项（ADR-0025 D5）：`0` = 关闭，项目级两端回「继承」。 */
+export const rosterTtlSettingSpec: PanelSettingSpec = {
+  state(scope, user, project) {
+    const label = (days: number) => (days === 0 ? "关闭" : `${days} 天`);
+    const inherited = scope === "project" && project.rosterTtlDays === undefined;
+    if (inherited) {
+      return {
+        text: `[继承 ${label(effectiveRosterTtlDays(user, project))}]`,
+        tone: "muted",
+      };
+    }
+    const own = scope === "user" ? user.rosterTtlDays : project.rosterTtlDays!;
+    return { text: `[${label(own)} ]`, tone: own === 0 ? "muted" : "success" };
+  },
+  cycle(scope, user, project) {
+    if (scope === "user") {
+      user.rosterTtlDays = nextPreset(ROSTER_TTL_PRESETS, user.rosterTtlDays);
+      return;
+    }
+    const cur = project.rosterTtlDays;
+    if (cur === undefined) {
+      project.rosterTtlDays = ROSTER_TTL_PRESETS[0];
+      return;
+    }
+    if (cur === ROSTER_TTL_PRESETS[ROSTER_TTL_PRESETS.length - 1]) {
+      delete project.rosterTtlDays;
+      return;
+    }
+    project.rosterTtlDays = nextPreset(ROSTER_TTL_PRESETS, cur);
+  },
+};
+
+/** 一级 tab：配置作用域（用户级 / 项目级）。 */
+export type PanelScope = "user" | "project";
+
+/**
+ * 设置项（非命令配置）的渲染与切换行为。
+ *
+ * 抽成描述符而不是继续在面板里特判 id（ADR-0008 的「设置区」原先只认得超时一项）：
+ * 新增一项设置只多一个描述符，不需要再碰渲染与按键分发。
+ */
+export interface PanelSettingSpec {
+  /** 当前状态的展示文本与色调（success = 已生效，muted = 继承 / 关闭）。 */
+  state(
+    scope: PanelScope,
+    user: UserConfig,
+    project: ProjectConfig,
+  ): { text: string; tone: "success" | "muted" };
+  /** Enter 时推进到下一个预设值。作用域由调用方给定，实现方只改传进去的对象。 */
+  cycle(scope: PanelScope, user: UserConfig, project: ProjectConfig): void;
+}
+
 export interface PanelCommandItem {
   id: string;
   name: string;
@@ -44,6 +138,8 @@ export interface PanelCommandItem {
   exempt: boolean;
   source: CommandSource;
   section: PanelSection;
+  /** 设置区的项才有：Enter 循环预设值，而不是切 on/off。 */
+  setting?: PanelSettingSpec;
 }
 
 export interface PanelOptions {
@@ -280,15 +376,13 @@ export class WechatSettingsPanel {
     const t = this.theme;
     const item = visible[index];
     const cursor = selected ? t.fg("accent", ">") : " ";
-    if (item.id === TIMEOUT_ITEM_ID) {
-      const secs =
-        this.tab === "user"
-          ? this.user.timeoutSeconds
-          : (this.project.timeoutSeconds ?? this.user.timeoutSeconds);
-      const stateText =
-        this.tab === "project" && this.project.timeoutSeconds === undefined
-          ? t.fg("muted", `[继承 ${secs}s]`)
-          : t.fg("success", `[${secs}s ]`);
+    if (item.setting) {
+      const { text, tone } = item.setting.state(
+        this.tab,
+        this.user,
+        this.project,
+      );
+      const stateText = t.fg(tone, text);
       const name = item.name;
       const desc = t.fg("dim", item.description);
       const line = `   ${cursor} ${stateText} ${name}  —  ${desc}`;
@@ -408,39 +502,15 @@ export class WechatSettingsPanel {
     }
   }
 
-  private toggleTimeout(): void {
-    if (this.tab === "user") {
-      const idx = TIMEOUT_PRESETS.indexOf(
-        this.user.timeoutSeconds as (typeof TIMEOUT_PRESETS)[number],
-      );
-      this.user.timeoutSeconds =
-        TIMEOUT_PRESETS[(idx + 1) % TIMEOUT_PRESETS.length];
-      this.saveUser(this.user);
-    } else {
-      const cur = this.project.timeoutSeconds;
-      if (cur === undefined) {
-        this.project.timeoutSeconds = TIMEOUT_PRESETS[0];
-      } else {
-        const idx = TIMEOUT_PRESETS.indexOf(
-          cur as (typeof TIMEOUT_PRESETS)[number],
-        );
-        if (idx === TIMEOUT_PRESETS.length - 1) {
-          delete this.project.timeoutSeconds; // 回到继承用户级
-        } else {
-          this.project.timeoutSeconds = TIMEOUT_PRESETS[idx + 1];
-        }
-      }
-      this.saveProject(this.project);
-    }
-    this.invalidate();
-    this.requestRender();
-  }
-
   private toggle(): void {
     const item = this.visibleItems()[this.selectedIndex];
     if (!item) return;
-    if (item.id === TIMEOUT_ITEM_ID) {
-      this.toggleTimeout();
+    if (item.setting) {
+      item.setting.cycle(this.tab, this.user, this.project);
+      if (this.tab === "user") this.saveUser(this.user);
+      else this.saveProject(this.project);
+      this.invalidate();
+      this.requestRender();
       return;
     }
     if (item.exempt) return;

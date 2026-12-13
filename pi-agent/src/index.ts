@@ -49,6 +49,7 @@ import { basename, join } from "node:path";
 import { homedir } from "node:os";
 import {
   extractAssistantText,
+  hasAssistantText,
   replyActionFor,
   deriveStatus,
   withWechatPrefix,
@@ -111,6 +112,7 @@ import {
 import {
   isCommandEnabled,
   effectiveTimeoutSeconds,
+  effectiveRosterTtlDays,
   defaultUserConfig,
   type UserConfig,
   type ProjectConfig,
@@ -121,6 +123,7 @@ import {
   admitCurrent,
   admitSearchedSession,
   archiveSession,
+  expireSessions,
   isListed,
   markEnabled,
   newSessionBlocker,
@@ -165,6 +168,7 @@ import {
   buildSwitchWaiting,
   buildTargetExpired,
   buildTuiPromptWaiting,
+  cleanSessionLabel,
   type SessionMenuEntry,
 } from "./session-menu.js";
 import { recapFromSessionLines, type SessionRecap } from "./session-recap.js";
@@ -175,8 +179,20 @@ import { buildHelpText, type HelpCommandEntry } from "./help.js";
 import {
   WechatSettingsPanel,
   type PanelCommandItem,
+  ROSTER_TTL_ITEM_ID,
   TIMEOUT_ITEM_ID,
+  rosterTtlSettingSpec,
+  timeoutSettingSpec,
 } from "./panel.js";
+import {
+  lastAssistantEntry,
+  pendingCount,
+  planCatchUp,
+  readUndeliveredState,
+  REFRESHED_CUSTOM_TYPE,
+  UNDELIVERED_CUSTOM_TYPE,
+  type EntryLike,
+} from "./undelivered.js";
 
 // ── File logging transport ────────────────────────────────────────────
 // pi does NOT redirect extension stderr to .pi/logs/ — stderr paints into the TUI.
@@ -307,6 +323,8 @@ export default function wechatBridge(pi: ExtensionAPI) {
   let activeTurn: WechatTurn | null = null;
   let queuedHistoryCount = 0;
   let lastEndSummary: AssistantSummary | null = null;
+  /** 本次 run 有没有产出过正文：未认领 run 结算时用它把「没正文」与「有正文」分开（ADR-0026 D1）。 */
+  let lastEndHadAssistantText = false;
   let currentAbort: (() => void) | undefined;
   let startPromise: Promise<void> | null = null;
   let bridgeError: string | undefined;
@@ -550,6 +568,16 @@ export default function wechatBridge(pi: ExtensionAPI) {
         exempt: true,
         source: "native",
         section: "setting",
+        setting: timeoutSettingSpec,
+      },
+      {
+        id: ROSTER_TTL_ITEM_ID,
+        name: "名单过期淘汰（天）",
+        description: "多久没活跃就移出名单（Enter 切换，关闭 = 不淘汰）",
+        exempt: true,
+        source: "native",
+        section: "setting",
+        setting: rosterTtlSettingSpec,
       },
     ];
     for (const c of NATIVE_COMMANDS) {
@@ -625,6 +653,81 @@ export default function wechatBridge(pi: ExtensionAPI) {
     await rosterLoading;
   }
 
+  /** 本进程是否已做过启动那次过期淘汰（只做一次）。 */
+  let rosterSwept = false;
+  /** 本进程内被过期淘汰移出的条数：`/resume` 脚注展示一次后清零（ADR-0025 D6）。 */
+  let expiredFootnotes = 0;
+
+  /**
+   * 载入名单并做一次启动时的过期淘汰。
+   *
+   * 过期淘汰必须排在载入**之后**：`sanitizeRoster` 在载入时做 `initialized` 迁移，若先按 TTL 判死，
+   * 旧文件里尚未迁移的条目会被误清成空名单（ADR-0025 D3）。
+   */
+  async function ensureRosterReady(ctx: ExtensionContext): Promise<void> {
+    await ensureRosterLoaded();
+    if (rosterSwept) return;
+    rosterSwept = true;
+    await expireRoster(ctx, "startup");
+  }
+
+  /** 会话路径 → 会话文件 mtime。读不到的不进表（调用方退回 lastVisitedAt，不判死）。 */
+  async function sessionActiveTimes(
+    paths: readonly string[],
+  ): Promise<Map<string, number>> {
+    const times = new Map<string, number>();
+    await Promise.all(
+      paths.map(async (path) => {
+        try {
+          const info = await stat(path);
+          times.set(path, info.mtimeMs);
+        } catch {
+          /* 文件被移走 / 无权限：不进表 = 退回最近访问时间 */
+        }
+      }),
+    );
+    return times;
+  }
+
+  /**
+   * 过期淘汰（ADR-0025 D3）：启动一次 + 渲染 `/resume`、`/history` 菜单前。
+   *
+   * 走 `update`（非 `updatePersisted`）：写盘失败只记日志、不回滚、不阻断菜单——
+   * 下次触发点会再跑一遍，为过期淘汰失败而拒绝展示菜单是比原问题更糟的死路。
+   */
+  async function expireRoster(
+    ctx: ExtensionContext,
+    trigger: "startup" | "menu",
+  ): Promise<void> {
+    const ttlDays = effectiveRosterTtlDays(userConfig, projectConfig);
+    if (!(ttlDays > 0)) return;
+    const roster = rosterStore.workspace(ctx.cwd);
+    if (roster.sessions.length === 0) return;
+    const current = currentSessionPath(ctx);
+    const lastActiveAt = await sessionActiveTimes(
+      roster.sessions.map((session) => session.path),
+    );
+    let removed: RosterSession[] = [];
+    rosterStore.update(ctx.cwd, (before) => {
+      const result = expireSessions(before, {
+        lastActiveAt,
+        now: Date.now(),
+        ttlDays,
+        currentPath: current,
+      });
+      removed = result.removed;
+      return result.roster;
+    });
+    if (removed.length === 0) return;
+    expiredFootnotes += removed.length;
+    log.info("roster expired", {
+      trigger,
+      count: removed.length,
+      ttlDays,
+      labels: removed.map((session) => session.label),
+    });
+  }
+
   /**
    * 会话文件的展示名与条数（pi 原生选择器口径），列表与入名单都用它。
    *
@@ -645,7 +748,9 @@ export default function wechatBridge(pi: ExtensionAPI) {
   function labelFor(info: SessionInfo | undefined, fallbackPath: string): string {
     const name = info?.name?.trim();
     if (name) return name;
-    const first = info?.firstMessage?.trim();
+    // 首条消息前面常带我们自己的前缀（`[wechat]` 转发标记、方括号时间戳）或 skill 注入块，
+    // 不剥掉的话名字永远是那串前缀（真机实测：`[wechat] [2026-12-03 00:`）。
+    const first = cleanSessionLabel(info?.firstMessage ?? "");
     if (first && first !== "(no messages)") {
       return textPreviewFor({ text: first, type: "text" }).slice(0, 24);
     }
@@ -945,6 +1050,8 @@ export default function wechatBridge(pi: ExtensionAPI) {
     msg: IncomingMessage,
     query: string | undefined,
   ): Promise<void> {
+    // 与 /resume 同一时机（ADR-0025 D3）：名额吃紧时不该逼用户先重启桥。
+    await expireRoster(ctx, "menu");
     const current = currentSessionPath(ctx);
     const roster = rosterStore.workspace(ctx.cwd);
     const infos = await sessionInfos(ctx.cwd);
@@ -1045,10 +1152,14 @@ export default function wechatBridge(pi: ExtensionAPI) {
 
   /** `/resume` 列表：先送达再认编号（ADR-0020）。首次展示与目标失效后刷新共用同一份。 */
   async function sendResumeMenu(ctx: ExtensionContext, msg: IncomingMessage): Promise<void> {
+    // 名额吃紧的痛点就在这个入口：先做过期淘汰（ADR-0025 D3 的第 2 个时机）。
+    await expireRoster(ctx, "menu");
     const current = currentSessionPath(ctx);
     const roster = rosterStore.workspace(ctx.cwd);
     const entries = await menuEntries(ctx, roster, current);
-    await sendTextReply(msg, buildResumeMenu(entries));
+    const expired = expiredFootnotes;
+    expiredFootnotes = 0; // 脚注只出现一次（ADR-0025 D6）
+    await sendTextReply(msg, buildResumeMenu(entries, expired));
     pendingOptions = {
       stage: "resume",
       options: createWechatOptionSet<OptionAction>(
@@ -1218,6 +1329,11 @@ export default function wechatBridge(pi: ExtensionAPI) {
       queuedCount: pendingTurns.length,
       error: bridgeError,
     });
+    // 待补发条数（ADR-0026 D5）：只算「推送没成功、还没补发」的，让用户不必记得敲 /refresh。
+    const pendingSuffix =
+      pendingUndelivered > 0
+        ? theme.fg("muted", ` +${pendingUndelivered} pending`)
+        : "";
     switch (status.kind) {
       case "disconnected":
         ctx.ui.setStatus(
@@ -1234,7 +1350,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
       case "connected":
         ctx.ui.setStatus(
           "wechat",
-          `${label} ${theme.fg("success", "connected")}`,
+          `${label} ${theme.fg("success", "connected")}${pendingSuffix}`,
         );
         break;
       case "processing": {
@@ -1244,7 +1360,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
             : "";
         ctx.ui.setStatus(
           "wechat",
-          `${label} ${theme.fg("accent", "processing")}${queued}`,
+          `${label} ${theme.fg("accent", "processing")}${queued}${pendingSuffix}`,
         );
         break;
       }
@@ -1404,6 +1520,13 @@ export default function wechatBridge(pi: ExtensionAPI) {
     const currentPath = currentSessionPath(ctx);
     lines.push(
       `Sessions: ${roster.sessions.length}/${ROSTER_LIMIT}${isListed(roster, currentPath) ? " (current listed)" : " (current not listed)"}`,
+    );
+    // 待补发条数（ADR-0026 D5）：手机上唯一能自查「有没有没送到的东西」的地方。
+    // 状态栏在 pi 侧，用户看手机时看不到；这一行与它的口径一致（推送没成功、待补发）。
+    lines.push(
+      pendingUndelivered > 0
+        ? `Undelivered: ${pendingUndelivered} pending — /refresh, or any WeChat message, catches up`
+        : "Undelivered: none",
     );
     const bridge = formatBridgeCounters(metrics.snapshot());
     if (bridge) lines.push(bridge);
@@ -1809,6 +1932,28 @@ export default function wechatBridge(pi: ExtensionAPI) {
         await sendTextReply(msg, await buildStatusText(ctx));
         return false;
       }
+      case "refresh": {
+        // 补发（ADR-0026 D3/D6）：把推送失败的未送达回复按顺序发来。
+        // 不产生 Turn、不写 pi 对话历史——与会话操作同一性质。
+        const catchUp = await flushUndelivered(msg, ctx, "refresh");
+        if (!ctx.isIdle()) {
+          // 有活动轮次：补完再附一行进度，不打断 run。
+          await sendTextReply(
+            msg,
+            bridgeNotices.undeliveredProgress(
+              catchUp.sent,
+              latestPartialText ? textPreviewFor({ text: latestPartialText, type: "text" }) : null,
+            ),
+          );
+        } else if (catchUp.sent === 0 && !catchUp.failed && catchUp.missing === 0) {
+          // 只有「本来就没有待补发的」才回这句。补发失败时已经发过「补发失败，仍保留待下次补发」，
+          // 正文已被裁剪时也已经发过「无法补发」——任一情况下再补一句「没有未送达的回复。」
+          // 都是自相矛盾（用户会以为东西还在）。
+          await sendTextReply(msg, bridgeNotices.undeliveredNone());
+        }
+        updateStatus(ctx);
+        return false;
+      }
       case "new": {
         if (!ctx.isIdle()) {
           await sendTextReply(
@@ -1817,6 +1962,10 @@ export default function wechatBridge(pi: ExtensionAPI) {
           );
           return false;
         }
+        // 拒绝之前先做过期淘汰（ADR-0025 D3 的第 3 个入口）：满额的痛点在这里最直接——
+        // 用一句「先 /archive」逼用户删掉一个会话，而其中几条可能只是长期没用过。
+        // 淘汰不改变「满额不自动淘汰」的语义（ADR-0018）：它只处理窗口外的那几条。
+        await expireRoster(ctx, "menu");
         // 名单满额就不新建（ADR-0018）：不自动淘汰，也不把旧会话当成已归档。
         const current = currentSessionPath(ctx);
         const blocker = newSessionBlocker(rosterStore.workspace(ctx.cwd), current);
@@ -1980,7 +2129,24 @@ export default function wechatBridge(pi: ExtensionAPI) {
       });
     }
 
+    lastInboundUserId = msg.userId;
     const intent = classifyCommand(msg.text ?? "", pluginSources);
+
+    // 补发（ADR-0026 D3 的第二层）：入站是最可靠的补发时机——此刻 context_token 刚刚刷新。
+    // 先补上一轮没送出去的模型正文，再处理本条（补发不是本条消息的回复，见 ADR-0015）。
+    //
+    // 两类报文必须豁免，否则它们会被一整轮补发挡在后面：
+    //  - `/refresh`（且**确实处于启用状态**）：它自己就会补发，先补一次会让同一条命令补两遍
+    //    （第二遍空手而归，还会多回一句「没有未送达」）。关掉 `/refresh` 时不豁免——那条报文
+    //    只会回「未在微信端启用」，若也不补发，待补的正文就一条都送不出去。
+    //  - stop / esc：ADR-0021 要求「stop 始终可用」，而它的使用场景恰恰是「桥看着像卡住了」，
+    //    不能让中止动作排在 20 条补发之后（单条超时 15s，最坏到分钟级）。
+    const defersCatchUp =
+      intent.kind === "native" &&
+      (intent.id === "stop" || (intent.id === "refresh" && enabledFor("refresh", false)));
+    if (pendingUndelivered > 0 && !defersCatchUp) {
+      await flushUndelivered(msg, ctx, "inbound");
+    }
 
     // 重投去重（adr/0015）：键取报文身份 client_id。放在归组之前——重投的报文既不该
     // 进拆包缓冲，也不该进积压计数。
@@ -2540,6 +2706,251 @@ export default function wechatBridge(pi: ExtensionAPI) {
 
   }
 
+  // ── 未送达回复：先推、推不动再补（ADR-0026）───────────────────────────
+
+  /** 最后一条入站报文的发送者：推送目标在 allowedUserId 缺失时的兜底。 */
+  let lastInboundUserId: string | undefined;
+
+  /** 待补发条数：状态栏 `+N pending` 的口径 = 推送没成功、等补发的条数。 */
+  let pendingUndelivered = 0;
+
+  /**
+   * 正在推送中的条目 id（推送是异步的，标记一落盘就可能被入站补发看到）。
+   *
+   * 少了这个集合会出现**重复发送**：某个 run 刚把标记落盘、`bot.send` 还在飞，此时用户发一句
+   * 微信消息 → 入站补发读到同一条标记 → 同一段正文被送两次。补发侧跳过「正在推送」的条目即可，
+   * 推送那条自己会记账。
+   */
+  const pushingNow = new Set<string>();
+
+  /**
+   * 当前**分支**的条目（ADR-0026 D2 补充）。
+   *
+   * 必须用 `getBranch()` 而不是 `getEntries()`：后者是整份会话文件，包含被 fork / rewind 放弃的
+   * 分支。读整份文件有两个真实后果：①放弃分支里的 `wechat-undelivered` 会永远算作待补发，
+   * 状态栏挂一个清不掉的 `+N pending`；②那个分支里的 assistant 正文可能被当成「最后一条」推到
+   * 手机上——把用户已经回退掉的内容发出去。`getBranch()` 从 leaf 回溯，正是当前历史。
+   *
+   * 因此**不退回 `getEntries()`**：拿不到分支就记一条 warn 并返回空表（这一次不显示 pending
+   * 是可接受的降级，把放弃分支的正文推给用户不是）。`ctx.sessionManager` 的类型是
+   * `ReadonlySessionManager`，`getBranch` 是必有成员——走到 warn 只可能是回归。
+   */
+  function entriesOf(ctx: ExtensionContext): EntryLike[] {
+    try {
+      const branch = ctx.sessionManager?.getBranch();
+      if (Array.isArray(branch)) return branch as EntryLike[];
+      log.warn("undelivered entries unavailable — getBranch returned no branch", {
+        type: typeof branch,
+      });
+      return [];
+    } catch (e) {
+      log.warn("undelivered entries unavailable — getBranch failed", {
+        error: e instanceof Error ? e.message : String(e),
+      });
+      return [];
+    }
+  }
+
+  function refreshPendingUndelivered(ctx: ExtensionContext): void {
+    pendingUndelivered = pendingCount(readUndeliveredState(entriesOf(ctx)));
+  }
+
+  /** 推给谁：授权发送者（ADR-0010 白名单），兜底用最后一条入站的 userId。 */
+  function pushTargetUserId(): string | undefined {
+    return userConfig.allowedUserId ?? lastInboundUserId;
+  }
+
+  /**
+   * 未认领 run 结算：把「最后一条模型正文」记成未送达回复，然后立刻主动推一次。
+   *
+   * 结算时才有 `runOrigin`（之后正文就只是文本了），也才拿得到「这个 run 是不是我们派的」。
+   * 排除 `local-input`：人就在 TUI 前面，那段字他已经看过，推到手机纯噪音（ADR-0026 D2）。
+   */
+  async function recordAndPushUndelivered(
+    ctx: ExtensionContext,
+    settledOrigin: string,
+    runHadAssistantText: boolean,
+    aborted: boolean,
+  ): Promise<void> {
+    // 先排除本地输入：他就在 TUI 前面、那段字已经看过（ADR-0026 D2）。这一条必须排在
+    // 连接判定**之前**：反过来的话，只要桥没连上，TUI 里每一次本地 run 也会写一条
+    // `undelivered skipped — bridge not connected`，而 README/ADR 把那行当作「断线期间
+    // 有正文没记也没推」的排障判据——本地输入根本不属该情形，留着只会让人误判成丢了东西。
+    if (settledOrigin === "local-input") return;
+    if (!bot || !connected || recoveringSession) {
+      // 断开 / 重登期间产出的正文既不推也不记（标记只有在连上期间才有补发机会）。
+      // 这条必须留痕：真机排障要能把「根本没记」与「记了但没推」分开，
+      // 否则「委派结果没收到」在日志里和「什么都没发生」长得一样。
+      log.warn("undelivered skipped — bridge not connected", {
+        origin: settledOrigin,
+        connected,
+        recoveringSession,
+      });
+      return;
+    }
+    // 这个 run 一条正文都没产出（只跑了工具调用 / 报错退出）：会话里「最后一条正文」是上一次
+    // run 的，推它等于把已经回过的内容再发一遍。没有正文就没有未送达回复（ADR-0026 D1）。
+    if (!runHadAssistantText) {
+      // info 而不是 debug：README 的 UAT 步骤与 ADR-0026 的排障判据都要求这一行在
+      // `~/.pi/logs/wechat_<日期>.log` 里查得到，而桥的 logger 阈值是 info。
+      log.info("undelivered skipped — run produced no assistant text");
+      return;
+    }
+    // 被取消的 run（TUI 里 esc / 中止）：正文多半是半截话，而「取消」是人的明确意思——
+    // 别把半截话推到手机上，也别让它占着待补发名额（ADR-0026 D2 补充）。
+    if (aborted) {
+      log.info("undelivered skipped — run was aborted", { origin: settledOrigin });
+      return;
+    }
+    const last = lastAssistantEntry(entriesOf(ctx));
+    if (!last) return;
+    // 标记先写：推送失败时它就是兜底层的凭据，不能等推完再写（中间崩就丢了）。
+    //
+    // 但**写盘失败不能把整条结算路径炸掉**：pi 的 `appendCustomEntry` 在持久化失败时会回滚内存
+    // 并把异常抛出来（磁盘满、会话目录只读）。这里吞掉只记错误——正文还在，先尽力推；只是这条
+    // 没有兜底凭据，推失败就真的丢了，所以日志要用 error 级别说清楚。
+    try {
+      pi.appendEntry(UNDELIVERED_CUSTOM_TYPE, {
+        entryId: last.entryId,
+        at: Date.now(),
+      });
+      log.info("undelivered recorded", {
+        entryId: last.entryId,
+        preview: textPreviewFor({ text: last.text, type: "text" }),
+      });
+    } catch (e) {
+      log.error("undelivered mark not persisted — 这条没有兜底凭据", {
+        entryId: last.entryId,
+        error: e instanceof Error ? e.message : String(e),
+      });
+    }
+
+    const userId = pushTargetUserId();
+    if (!userId) {
+      refreshPendingUndelivered(ctx);
+      return;
+    }
+    let pushed = false;
+    pushingNow.add(last.entryId);
+    try {
+      await bot.send(userId, stripMarkdown(last.text));
+      pushed = true;
+    } catch (e) {
+      // 推失败不是异常：能确认的来源是无缓存 token、网络/平台错误；平台是否因 token 陈旧拒收
+      // 尚未测出来（见 ADR-0026 的阴性对照）。一律留作补发，不当错误处理掉。
+      log.warn("undelivered push failed", {
+        entryId: last.entryId,
+        error: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      // 推完（成功或失败）都要放开：失败的那条本来就该由补发接手。
+      pushingNow.delete(last.entryId);
+    }
+    if (pushed) {
+      // 记账与推送分开处理：已经送到用户手上的东西不能因为记账失败就记成 push failed
+      // （那是谎报，还会让日志分析得出「窗口很短」的错误结论）。代价是记账失败时下次会重发一次。
+      try {
+        pi.appendEntry(REFRESHED_CUSTOM_TYPE, { ids: [last.entryId], via: "push" });
+      } catch (e) {
+        log.error("undelivered push bookkeeping failed — 下次补发会重发这一条", {
+          entryId: last.entryId,
+          error: e instanceof Error ? e.message : String(e),
+        });
+      }
+      // 送没送到只看推送这一步；记账成功与否都要记「pushed」，否则日志会把已送达算成失败。
+      log.info("undelivered pushed", { entryId: last.entryId, userId });
+    }
+    refreshPendingUndelivered(ctx);
+  }
+
+  /**
+   * 补发（ADR-0026 D3 第二层）：把推送失败的未送达回复按记录顺序送出。
+   * 入站那一刻 `context_token` 必然新鲜，是成功率最高的时机；`/refresh` 是手动入口。
+   */
+  async function flushUndelivered(
+    reply: IncomingMessage,
+    ctx: ExtensionContext,
+    trigger: "inbound" | "refresh",
+  ): Promise<{ sent: number; failed: boolean; missing: number }> {
+    if (!bot || !connected || recoveringSession) return { sent: 0, failed: false, missing: 0 };
+    const entries = entriesOf(ctx);
+    const plan = planCatchUp(entries, readUndeliveredState(entries));
+    // 跳过「推送正在进行」的条目：它们马上会自己送到，补发再送一遍就是重复。
+    const deliverable = plan.items.filter((item) => !pushingNow.has(item.entryId));
+    if (deliverable.length === 0 && plan.missingIds.length === 0) {
+      return { sent: 0, failed: false, missing: 0 };
+    }
+
+    const sent: string[] = [];
+    let failure: string | undefined;
+    for (const item of deliverable) {
+      try {
+        // 模型正文：不加 `[bridge] ` 前缀（作者是模型，见 ADR-0016 / ADR-0026 D4）。
+        await sendAssistantText(reply, item.text);
+        sent.push(item.entryId);
+      } catch (e) {
+        // 一条失败就停：后面的留到下次补，不半途打乱顺序。
+        failure = e instanceof Error ? e.message : String(e);
+        log.warn("undelivered flush failed", {
+          trigger,
+          entryId: item.entryId,
+          error: failure,
+        });
+        break;
+      }
+    }
+    // 历史被裁剪的条目按已处理记账，否则它会永远挂在 pending 上。
+    const settledIds = [...sent, ...plan.missingIds];
+    if (settledIds.length > 0) {
+      // 记账失败不能让这次入站处理中断（用户那句话还没被处理），代价是下次会重发已送的条目。
+      try {
+        pi.appendEntry(REFRESHED_CUSTOM_TYPE, { ids: settledIds, via: "catchup" });
+      } catch (e) {
+        log.error("undelivered flush bookkeeping failed — 已送的会在下次重发", {
+          ids: settledIds,
+          error: e instanceof Error ? e.message : String(e),
+        });
+      }
+    }
+    if (plan.droppedIds.length > 0) {
+      // 文案得按 `/refresh` 是否启用分支：关掉后它只会回「未启用」，不能再引导用户去敲。
+      const overflow = bridgeNotices.undeliveredOverflow(
+        plan.droppedIds.length,
+        enabledFor("refresh", false),
+      );
+      await sendTextReply(reply, overflow).catch(
+        (e) => log.warn("undelivered overflow notice not delivered", { error: String(e) }),
+      );
+    }
+    if (failure !== undefined) {
+      await sendTextReply(reply, bridgeNotices.undeliveredFlushFailed(failure)).catch(
+        (e) => log.warn("undelivered failure notice not delivered", { error: String(e) }),
+      );
+    }
+    // 正文已不在会话里（历史被裁剪）：这段永远送不出去，不能让它安静地消失，
+    // 否则用户会以为「没东西可补」，实际是一条回复永久丢了（ADR-0026 D5 的告知口径）。
+    if (plan.missingIds.length > 0) {
+      await sendTextReply(reply, bridgeNotices.undeliveredMissing(plan.missingIds.length)).catch(
+        (e) => log.warn("undelivered missing notice not delivered", { error: String(e) }),
+      );
+    }
+    log.info("undelivered flushed", {
+      trigger,
+      count: sent.length,
+      missing: plan.missingIds.length,
+      dropped: plan.droppedIds.length,
+      failed: failure !== undefined,
+    });
+    refreshPendingUndelivered(ctx);
+    // `failed` / `missing` 单独回给调用方：这两类已经发过自己的通知，
+    // 不该再补一句「没有未送达」——那句会让用户以为东西还在等着补。
+    return {
+      sent: sent.length,
+      failed: failure !== undefined,
+      missing: plan.missingIds.length,
+    };
+  }
+
   // ── Lifecycle events ─────────────────────────────────────────────────
 
   // 来源判定（adr/0016）：input 事件是唯一拿得到「谁在派发」的时机。source 恒为
@@ -2616,15 +3027,23 @@ export default function wechatBridge(pi: ExtensionAPI) {
     // agent_end may fire multiple times for one turn (auto-retry / auto-compact).
     // Record the latest summary; the reply is sent once on agent_settled.
     lastEndSummary = extractAssistantText(event.messages);
+    lastEndHadAssistantText = hasAssistantText(event.messages);
     currentAbort = undefined;
     updateStatus(ctx);
   });
 
-  pi.on("agent_settled", async (_event, ctx) => trackInbound(settleRun(ctx)));
+  pi.on("agent_settled", async (event, ctx) =>
+    trackInbound(settleRun(ctx, { aborted: event?.aborted === true })),
+  );
 
-  async function settleRun(ctx: ExtensionContext): Promise<void> {
+  async function settleRun(
+    ctx: ExtensionContext,
+    opts: { aborted?: boolean } = {},
+  ): Promise<void> {
     // 一次 run 结束：来源归未知，等下一次 input 事件重新判定（adr/0016）。
     // 放在函数开头：下面「无 activeTurn」的提前 return 同样必须复位。
+    // 先留存本次 run 的来源：未送达判定要用它（ADR-0026 D2）。
+    const settledOrigin = runOrigin;
     runOrigin = "unknown";
     // claim 也在这里收口（adr/0016）：pi.sendUserMessage 是发后不管——prompt 内部失败
     // （compaction 进行中、无模型等）只走 runner.emitError，不会让派发侧的 await 抛，
@@ -2636,12 +3055,28 @@ export default function wechatBridge(pi: ExtensionAPI) {
     timeoutTimer = null;
     const turn = activeTurn;
     const summary = lastEndSummary;
+    const endHadAssistantText = lastEndHadAssistantText;
     const accepted = startedWechatTurn === turn;
     if (accepted) activeTurn = null;
     lastEndSummary = null;
+    lastEndHadAssistantText = false;
     startedWechatTurn = null;
     if (!turn || !accepted) {
       if (turn) await failUnconfirmedTurn(turn, "settled");
+      // 这个 run 不是我们派的（委派结果回流、其他扩展唤醒…），正文原本会在这里被丢掉。
+      // **即使此刻挂着一个没核销的微信 turn 也照记**：那个 turn 已经按「未确认」失败了，
+      // 不会有别的路径送这段正文；而「有 turn 在飞」恰恰是委派结果回流最常见的时机。
+      // 兜一层：未送达记账再怎么出错，也不能挡住下面推进队列与刷新状态栏。
+      await recordAndPushUndelivered(
+        ctx,
+        settledOrigin,
+        endHadAssistantText,
+        opts.aborted === true,
+      ).catch((e) =>
+        log.error("undelivered bookkeeping failed", {
+          error: e instanceof Error ? e.message : String(e),
+        }),
+      );
       if (connected && !queuedHistoryCount && pendingTurns.length) await pumpTurn();
       log.debug("agent settled without an active WeChat turn");
       updateStatus(ctx);
@@ -2824,7 +3259,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
   };
 
   pi.registerCommand("wechat-setting", {
-    description: "配置微信端命令穿透与不活跃超时",
+    description: "配置微信端命令穿透、不活跃超时与名单过期淘汰",
     handler: openSettings,
   });
 
@@ -2910,12 +3345,19 @@ export default function wechatBridge(pi: ExtensionAPI) {
       starting = null;
       connecting = false;
       if (!heldLock) releaseLocalTransport();
+      // `connecting` 是状态渲染的优先级字段（登录未完成时压过 `connected`），所以必须在这里
+      // 落下之后再刷一次：否则连成功后状态栏永远停在 `connecting`，`+N pending` 也一起看不见
+      // （AGENTS.md 要求「桥现在什么状态、队列堆了几条」都能看出来）。
+      if (connected && inboundContext) updateStatus(inboundContext);
     }
   };
 
   async function connectTransport(ctx: ExtensionContext, intent: LoginIntent): Promise<void> {
+    // 配置先于过期淘汰：窗口来自配置，先跑会用默认 7 天覆盖用户的设置（ADR-0025 D5）。
+    await reloadConfig(ctx);
     // 名单必须先载入：无包文件时写盘会覆盖已有名单（ADR-0018）。
-    await ensureRosterLoaded();
+    // 载入后立刻做过期淘汰（ADR-0025 D3 的第 1 个时机）。
+    await ensureRosterReady(ctx);
     // 单例锁（adr/0017）：一个 pi 进程最多持有一份微信传输。SDK 的游标存在共享的
     // FileStorage 里，双 poll 会互相推进游标——不是抢，而是双向静默丢消息。
     let lock: BridgeLockResult;
@@ -3083,6 +3525,9 @@ export default function wechatBridge(pi: ExtensionAPI) {
       }
       bridgeError = undefined;
       welcomedUsers.clear();
+      // 待补发条数在「切过会话」或「重连前有标记」时会变，连上时重算一次，
+      // 好让收尾那次 updateStatus（见 startWechat 的 finally）画对 `+N pending`。
+      refreshPendingUndelivered(ctx);
       ctx.ui.notify(
         `WeChat connected!\nAccount: ${creds.accountId}\n\n${helpText()}`,
         "info",
@@ -3497,8 +3942,11 @@ export default function wechatBridge(pi: ExtensionAPI) {
   }
 
   pi.on("session_start", async (_event, ctx) => {
-    await ensureRosterLoaded();
+    // 配置先于过期淘汰：窗口来自配置，先跑会用默认 7 天覆盖用户的设置（ADR-0025 D5）。
     await reloadConfig(ctx);
+    await ensureRosterReady(ctx);
+    // 未送达回复的待补发计数（ADR-0026）：跨进程重启后靠会话里的标记重建。
+    refreshPendingUndelivered(ctx);
     const after = pendingAfterReconnect;
     if (after) {
       clearSwitchWaitNotice();
@@ -3539,6 +3987,9 @@ export default function wechatBridge(pi: ExtensionAPI) {
       after.kind,
       after.kind === "switch" && after.insertIfMissing === true,
     );
+    // 换了会话就换了一份「会话里的未送达标记」：待补发计数按新会话重算，
+    // 不能把上一个会话的 pending 挂在状态栏上（ADR-0026 D5）。
+    refreshPendingUndelivered(ctx);
     if (!connected || !bot) {
       log.warn("session replace notification skipped — bridge not connected", { kind: after.kind });
       await dropHeldMessages("reconnect-failed");

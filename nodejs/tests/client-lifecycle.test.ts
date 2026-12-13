@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WeChatBot } from '../src/core/client.js'
+import { NoContextError } from '../src/core/errors.js'
 import { STORAGE_KEYS } from '../src/storage/interface.js'
 
 function deferred() {
@@ -149,5 +150,63 @@ describe('真实 SDK 生命周期，替换外部 HTTP', () => {
       bot.stop()
       await running
     }
+  })
+})
+
+describe('主动推送 send() 的真实链路（桥的未送达推送依赖它）', () => {
+  it('用缓存的 context_token 发出 sendmessage：正文与 token 都进请求体', async () => {
+    const bot = new WeChatBot({ storage: 'memory', logLevel: 'silent' })
+    await bot.storage.set(STORAGE_KEYS.CREDENTIALS, {
+      token: 'auth-token', accountId: 'acct', userId: 'owner', baseUrl: 'https://example.test',
+    })
+    await bot.storage.set(STORAGE_KEYS.CONTEXT_TOKENS, { peer: 'ctx-token' })
+    await bot.login()
+
+    const posted: any[] = []
+    const polling = deferred()
+    let polls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      if (url.endsWith('/ilink/bot/sendmessage')) {
+        posted.push(JSON.parse(String(init.body)))
+        return fakeResponse({ ret: 0 })
+      }
+      if (url.endsWith('/getupdates')) {
+        if (++polls > 1) {
+          return new Promise<Response>((_, reject) => init.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true }))
+        }
+        polling.resolve()
+        return fakeResponse({ msgs: [] })
+      }
+      return fakeResponse({})
+    }))
+
+    const running = bot.start()
+    try {
+      // 首轮 getupdates 发出时，runPolling 里的 contextStore.load() 已经完成了。
+      await polling.promise
+      await bot.send('peer', 'hello push')
+    } finally {
+      bot.stop()
+      await running
+    }
+
+    expect(posted).toHaveLength(1)
+    expect(posted[0].msg).toMatchObject({ to_user_id: 'peer', context_token: 'ctx-token' })
+    expect(posted[0].msg.item_list[0].text_item.text).toBe('hello push')
+  })
+});
+
+describe('主动推送 send() 的上下文契约（桥的未送达推送依赖它）', () => {
+  it('没有缓存 context_token 时抛 NoContextError，而不是别的错', async () => {
+    const bot = new WeChatBot({ storage: 'memory', logLevel: 'silent' })
+    await expect(bot.send('user-1', 'hello')).rejects.toBeInstanceOf(NoContextError)
+  })
+
+  it('send 只读进程内缓存：storage 里有 token 但没 start() 载入过 → 仍然抛 NoContextError', async () => {
+    // 桥的 UAT 手册靠这个契约制造「推送失败」：把 context_tokens.json 改名后必须让进程重新载入，
+    // 否则缓存里那份 token 照样能用。这里是把那个前提钉死。
+    const bot = new WeChatBot({ storage: 'memory', logLevel: 'silent' })
+    await bot.storage.set(STORAGE_KEYS.CONTEXT_TOKENS, { 'user-1': 'tok-from-disk' })
+    await expect(bot.send('user-1', 'hello')).rejects.toBeInstanceOf(NoContextError)
   })
 })

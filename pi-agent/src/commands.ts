@@ -2,7 +2,8 @@
  * 微信端命令分类（纯逻辑，无 IO / 无 pi 运行时依赖）。
  *
  * 命令分两类（见 docs/adr/0007-command-passthrough.md）：
- *  - 原生命令：桥重实现的 pi 能力（stop/esc、compact、reload、new、resume、archive、status、help）。
+ *  - 原生命令：桥重实现的 pi 能力（stop/esc、compact、reload、new、resume、archive、history、
+ *    refresh、status、help）。
  *  - 插件命令：pi 的 skill / prompt / 扩展命令，按名字穿透。
  */
 
@@ -14,6 +15,7 @@ export type NativeCommandId =
   | "resume"
   | "archive"
   | "history"
+  | "refresh"
   | "status"
   | "help";
 
@@ -66,6 +68,14 @@ export const NATIVE_COMMANDS: NativeCommand[] = [
     // 豁免：与 /resume、/archive 同属会话导航，也是名单满额时的逃生口（ADR-0022）。
     exempt: true,
     description: "用一句话搜索历史会话（不给参数就列最近 5 个）",
+  },
+  {
+    id: "refresh",
+    tokens: ["/refresh"],
+    // 不豁免、默认开（ADR-0026 D6）：它是把没送到手机的回复取回来的入口，
+    // 默认关等于没做；但仍留在面板里可关，维持「非豁免命令一律可关」。
+    exempt: false,
+    description: "补发未送达的回复（推送失败的那些；在微信里发任何消息也会顺带补发）",
   },
   {
     id: "status",

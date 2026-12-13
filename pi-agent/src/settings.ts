@@ -14,11 +14,19 @@
  */
 export const DEFAULT_TIMEOUT_SECONDS = 60;
 
+/**
+ * 默认过期淘汰窗口（天）：一周。`0` 表示关闭。
+ * 见 docs/adr/0025-wechat-roster-expiry.md。
+ */
+export const DEFAULT_ROSTER_TTL_DAYS = 7;
+
 export type Switch = "on" | "off";
 export type ProjectSwitch = "inherit" | Switch;
 
 export interface UserConfig {
   timeoutSeconds: number;
+  /** 微信可恢复名单的过期淘汰窗口（天），0 = 关闭。 */
+  rosterTtlDays: number;
   commands: Record<string, Switch>;
   /** 发送者白名单（ADR-0010）：未设 = 首用户配对；设了 = 显式锁定。 */
   allowedUserId?: string;
@@ -26,12 +34,19 @@ export interface UserConfig {
 
 export interface ProjectConfig {
   timeoutSeconds?: number;
+  /** 缺省即继承用户级；显式 `0` 是「本目录关闭」。 */
+  rosterTtlDays?: number;
   commands?: Record<string, ProjectSwitch>;
 }
 
 export function defaultUserConfig(): UserConfig {
-  // help 默认开（发现入口），其余命令默认关；豁免命令与配置无关。见 adr/0009。
-  return { timeoutSeconds: DEFAULT_TIMEOUT_SECONDS, commands: { help: "on" } };
+  // help / refresh 默认开（发现入口 + 取回结果的入口），其余命令默认关；
+  // 豁免命令与配置无关。见 adr/0009 与 adr/0026 D6。
+  return {
+    timeoutSeconds: DEFAULT_TIMEOUT_SECONDS,
+    rosterTtlDays: DEFAULT_ROSTER_TTL_DAYS,
+    commands: { help: "on", refresh: "on" },
+  };
 }
 
 /** 某命令是否在微信端启用。豁免命令恒开，与配置无关。 */
@@ -57,6 +72,36 @@ export function effectiveTimeoutSeconds(
   return t > 0 ? t : DEFAULT_TIMEOUT_SECONDS;
 }
 
+/**
+ * 生效的过期淘汰窗口（天）。项目级非空则覆盖，否则落回用户级，再落回默认。
+ * `0` 是合法值（关闭），不当成缺失；负数等非法值落回默认。
+ */
+export function effectiveRosterTtlDays(
+  user: UserConfig,
+  project: ProjectConfig,
+): number {
+  const t =
+    project.rosterTtlDays ?? user.rosterTtlDays ?? DEFAULT_ROSTER_TTL_DAYS;
+  return Number.isFinite(t) && t >= 0 ? Math.floor(t) : DEFAULT_ROSTER_TTL_DAYS;
+}
+
+/**
+ * 解析「过期淘汰窗口」：只接受数字与数字字符串，`0` 合法（关闭）。
+ *
+ * 不能用 `Number(...)` 直接转：`null` / `false` / `[]` 都会被转成 `0`，等于把「手改坏了」
+ * 静默解释成「关闭淘汰」；`true` 会变成 1 天。这些都不是用户能表达的意图。
+ */
+function parseTtlDays(raw: unknown): number | undefined {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : undefined;
+  }
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
+  }
+  return undefined;
+}
+
 /** 防御性解析：把未知 JSON 归一化为合法 UserConfig。 */
 export function normalizeUserConfig(raw: unknown): UserConfig {
   const base = defaultUserConfig();
@@ -66,6 +111,9 @@ export function normalizeUserConfig(raw: unknown): UserConfig {
   if (Number.isFinite(timeout) && timeout > 0) {
     base.timeoutSeconds = Math.floor(timeout);
   }
+  // 0 是合法值（关闭过期淘汰），不当缺失吃掉。
+  const ttl = parseTtlDays(r.rosterTtlDays);
+  if (ttl !== undefined) base.rosterTtlDays = ttl;
   const commands = r.commands;
   if (commands && typeof commands === "object") {
     for (const [k, v] of Object.entries(commands as Record<string, unknown>)) {
@@ -88,6 +136,8 @@ export function normalizeProjectConfig(raw: unknown): ProjectConfig {
   if (Number.isFinite(timeout) && timeout > 0) {
     out.timeoutSeconds = Math.floor(timeout);
   }
+  const ttl = parseTtlDays(r.rosterTtlDays);
+  if (ttl !== undefined) out.rosterTtlDays = ttl;
   const commands = r.commands;
   if (commands && typeof commands === "object") {
     out.commands = {};

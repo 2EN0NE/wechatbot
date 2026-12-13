@@ -76,6 +76,24 @@ export function extractAssistantText(
   return {};
 }
 
+/**
+ * 这次 run 有没有产出过 assistant 正文（任意一条，不要求是最后一条）。
+ *
+ * 未认领 run 的未送达判定要用它（ADR-0026 D1）：run 只跑了工具调用、或直接报错退出时
+ * 一条正文都没有，此时去「会话里最后一条 assistant 正文」会拿到**上一次**已经回过的内容，
+ * 再推一次就是平白多打扰一条。
+ */
+export function hasAssistantText(messages: MessageLike[]): boolean {
+  return messages.some((message) => {
+    if (message.role !== "assistant") return false;
+    if (typeof message.content === "string") return message.content.trim() !== "";
+    const blocks = Array.isArray(message.content) ? message.content : [];
+    return blocks.some(
+      (block) => block.type === "text" && typeof block.text === "string" && block.text.trim() !== "",
+    );
+  });
+}
+
 // ── reply action (stopReason → what to send back) ──────────────────────
 
 export type ReplyAction =

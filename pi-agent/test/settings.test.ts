@@ -4,6 +4,8 @@ import {
   defaultUserConfig,
   isCommandEnabled,
   effectiveTimeoutSeconds,
+  effectiveRosterTtlDays,
+  DEFAULT_ROSTER_TTL_DAYS,
   normalizeUserConfig,
   normalizeProjectConfig,
   DEFAULT_TIMEOUT_SECONDS,
@@ -12,7 +14,11 @@ import {
 } from "../src/settings.js";
 
 describe("isCommandEnabled", () => {
-  const user: UserConfig = { timeoutSeconds: 180, commands: { status: "on" } };
+  const user: UserConfig = {
+    timeoutSeconds: 180,
+    rosterTtlDays: 7,
+    commands: { status: "on" },
+  };
   const empty: ProjectConfig = {};
 
   it("always enables exempt commands regardless of config", () => {
@@ -52,7 +58,7 @@ describe("effectiveTimeoutSeconds", () => {
   it("uses project value when present", () => {
     expect(
       effectiveTimeoutSeconds(
-        { timeoutSeconds: 180, commands: {} },
+        { timeoutSeconds: 180, rosterTtlDays: 7, commands: {} },
         { timeoutSeconds: 300 },
       ),
     ).toBe(300);
@@ -60,7 +66,7 @@ describe("effectiveTimeoutSeconds", () => {
 
   it("falls back to user, then default", () => {
     expect(
-      effectiveTimeoutSeconds({ timeoutSeconds: 120, commands: {} }, {}),
+      effectiveTimeoutSeconds({ timeoutSeconds: 120, rosterTtlDays: 7, commands: {} }, {}),
     ).toBe(120);
     expect(effectiveTimeoutSeconds(defaultUserConfig(), {})).toBe(
       DEFAULT_TIMEOUT_SECONDS,
@@ -69,7 +75,7 @@ describe("effectiveTimeoutSeconds", () => {
 
   it("rejects non-positive values with the default", () => {
     expect(
-      effectiveTimeoutSeconds({ timeoutSeconds: 0, commands: {} }, {}),
+      effectiveTimeoutSeconds({ timeoutSeconds: 0, rosterTtlDays: 7, commands: {} }, {}),
     ).toBe(DEFAULT_TIMEOUT_SECONDS);
   });
 });
@@ -96,8 +102,8 @@ describe("normalizeUserConfig", () => {
       commands: { status: "on", help: "nope", bad: 1 },
     });
     expect(out.timeoutSeconds).toBe(90);
-    // 默认 help:on 保留；输入里的 status:on 生效；help:"nope"/bad 被丢弃。
-    expect(out.commands).toEqual({ help: "on", status: "on" });
+    // 默认 help:on / refresh:on 保留；输入里的 status:on 生效；help:"nope"/bad 被丢弃。
+    expect(out.commands).toEqual({ help: "on", refresh: "on", status: "on" });
   });
 
   it("explicit help off is respected", () => {
@@ -109,6 +115,18 @@ describe("normalizeUserConfig", () => {
     expect(normalizeUserConfig({ timeoutSeconds: -5 }).timeoutSeconds).toBe(
       DEFAULT_TIMEOUT_SECONDS,
     );
+  });
+
+  it("rosterTtlDays：0 与数字字符串照收，null / 布尔 / 数组落到默认 7", () => {
+    // `Number(null)` 是 0：不挡住的话，手改坏一个 null 就等于「静默关闭淘汰」。
+    expect(normalizeUserConfig({ rosterTtlDays: 0 }).rosterTtlDays).toBe(0);
+    expect(normalizeUserConfig({ rosterTtlDays: "14" }).rosterTtlDays).toBe(14);
+    expect(normalizeUserConfig({ rosterTtlDays: 7.9 }).rosterTtlDays).toBe(7);
+    for (const bad of [null, true, false, [], {}, "", "abc", -1, Infinity]) {
+      expect(normalizeUserConfig({ rosterTtlDays: bad }).rosterTtlDays).toBe(
+        DEFAULT_ROSTER_TTL_DAYS,
+      );
+    }
   });
 
   it("保留非空 allowedUserId，丢弃空串与非字符串", () => {
@@ -144,5 +162,35 @@ describe("normalizeProjectConfig", () => {
     });
     expect(out.timeoutSeconds).toBe(240);
     expect(out.commands).toEqual({ status: "on", help: "inherit", bad: "off" });
+  });
+});
+
+describe("effectiveRosterTtlDays（ADR-0025 D5）", () => {
+  const user = { ...defaultUserConfig() };
+
+  it("默认 7 天", () => {
+    expect(user.rosterTtlDays).toBe(DEFAULT_ROSTER_TTL_DAYS);
+    expect(effectiveRosterTtlDays(defaultUserConfig(), {})).toBe(7);
+  });
+
+  it("项目级覆盖用户级；未设则继承用户级", () => {
+    expect(effectiveRosterTtlDays({ ...user, rosterTtlDays: 14 }, { rosterTtlDays: 3 })).toBe(3);
+    expect(effectiveRosterTtlDays({ ...user, rosterTtlDays: 14 }, {})).toBe(14);
+  });
+
+  it("0 = 关闭，是合法值而不是缺失", () => {
+    expect(effectiveRosterTtlDays({ ...user, rosterTtlDays: 0 }, {})).toBe(0);
+    expect(effectiveRosterTtlDays({ ...user, rosterTtlDays: 7 }, { rosterTtlDays: 0 })).toBe(0);
+  });
+
+  it("负数等非法值落回默认", () => {
+    expect(effectiveRosterTtlDays({ ...user, rosterTtlDays: -3 }, {})).toBe(7);
+  });
+
+  it("normalize 不吃掉 0，也丢弃非法值", () => {
+    expect(normalizeUserConfig({ rosterTtlDays: 0 }).rosterTtlDays).toBe(0);
+    expect(normalizeUserConfig({ rosterTtlDays: -1 }).rosterTtlDays).toBe(7);
+    expect(normalizeProjectConfig({ rosterTtlDays: 0 }).rosterTtlDays).toBe(0);
+    expect(normalizeProjectConfig({ rosterTtlDays: 30 }).rosterTtlDays).toBe(30);
   });
 });

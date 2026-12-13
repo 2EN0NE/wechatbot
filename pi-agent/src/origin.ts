@@ -68,6 +68,63 @@ export const bridgeNotices = {
         return withBridgeNoticePrefix(`消息处理失败：${oneLine(error)}`);
     },
 
+    /**
+     * 补发（Catch-up）相关话术，见 ADR-0026。
+     *
+     * 注意：**补发正文本身不加前缀**——那是模型回复，不是桥通知（ADR-0016）。
+     * 只有下面这几种「桥要说的话」才带 `[bridge] `。
+     *
+     * 前缀口径沿用既有实践：查询结果（如 `/status`、`/help`）不加——他知道是自己问的；
+     * 进度回执（如 `/new` 进度）、意外情况（失败、超限截断）加——那才是标签的价值。
+     * 所以 `undeliveredNone()` 故意不加前缀，别照着下面几条给它补上。
+     */
+    undeliveredNone(): string {
+        return "没有未送达的回复。";
+    },
+
+    /** 有活动轮次时 `/refresh` 的进度回执：补了几条 + 当前跑到哪。 */
+    undeliveredProgress(sent: number, progress: string | null): string {
+        const head = sent > 0 ? `已补发 ${sent} 条未送达回复。` : "没有待补发的回复。";
+        const tail = progress
+            ? `\n\n当前轮次仍在跑，最新进度：\n${progress}`
+            : "\n\n当前轮次仍在跑，尚无输出。";
+        return withBridgeNoticePrefix(`${head}${tail}`);
+    },
+
+    /** 补发失败：必须让用户知道「没送出去」，否则他会以为没有未送达的东西。 */
+    undeliveredFlushFailed(error: string): string {
+        return withBridgeNoticePrefix(
+            `未送达回复补发失败，仍保留待下次补发：${oneLine(error)}`,
+        );
+    },
+
+    /**
+     * 未送达条数超过上限：与 ADR-0015 的超限归档同一口径，只送最近的。
+     *
+     * `refreshAvailable` 必传：`/refresh` 不豁免、可在面板关掉（ADR-0026 D6），
+     * 关掉后照着「再发 /refresh」去敲只会得到「未在微信端启用」——文案不能瞎指路。
+     */
+    undeliveredOverflow(dropped: number, refreshAvailable: boolean): string {
+        const how = refreshAvailable
+            ? "再发 /refresh，或在微信里发一句话，都会继续补发。"
+            : "在微信里发一句话就会继续补发。";
+        return withBridgeNoticePrefix(
+            `还有 ${dropped} 条较早的未送达回复未发送（超过单次上限），${how}`,
+        );
+    },
+
+    /**
+     * 待补发的正文已不在会话里（历史被裁剪）：这段永远送不出去。
+     *
+     * 必须说出来：沉默地按「已处理」记账，用户看到的是「没有未送达的回复」，
+     * 而他确实丢了一条回复——那是谎报（ADR-0026 D5 要消灭的正是静默丢失）。
+     */
+    undeliveredMissing(count: number): string {
+        return withBridgeNoticePrefix(
+            `有 ${count} 条未送达回复的正文已不在会话里（历史被裁剪），无法补发；这些条目按已处理记账，不再计入待补发。`,
+        );
+    },
+
     attachmentFailed(fileName: string): string {
         return withBridgeNoticePrefix(`文件发送失败：${fileName}`);
     },

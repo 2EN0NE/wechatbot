@@ -8,9 +8,17 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test --",
-    "drill": "node scripts/journal-drill.mjs"
+    "drill": "node scripts/journal-drill.mjs",
+    "drill:roster": "node scripts/roster-sweep-drill.mjs",
+    "uat:preflight": "node scripts/uat-preflight.mjs",
+    "uat:verify": "node scripts/uat-verify.mjs",
+    "drill:undelivered": "node scripts/undelivered-drill.mjs",
+    "drill:roundtrip": "node scripts/append-roundtrip-drill.mjs",
+    "drill:bridge": "node scripts/bridge-e2e-drill.mjs"
   },
-  "keywords": ["pi-package"],
+  "keywords": [
+    "pi-package"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -24,7 +32,9 @@
     "package.json"
   ],
   "pi": {
-    "extensions": ["./src/index.ts"]
+    "extensions": [
+      "./src/index.ts"
+    ]
   },
   "dependencies": {
     "@wechatbot/wechatbot": "file:../nodejs",

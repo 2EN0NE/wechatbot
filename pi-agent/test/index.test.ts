@@ -13,6 +13,12 @@ const h = vi.hoisted(() => ({
   failSeparatorTimes: 0,
   /** 用例挂钩：登录不能复用凭证，必须扫码（ADR-0019 的自动连接停止点）。 */
   loginNeedsQr: false,
+  /** 用例挂钩：主动推送（ADR-0026）失败，用来走「推不动等补发」那一支。 */
+  failPush: false,
+  /** `pi.appendEntry` 收到的桥自定义条目（未送达 / 已送达标记）。 */
+  appended: [] as Array<{ customType: string; data?: any }>,
+  /** 同上，但以「会话条目」的形态存在，供 getEntries() 读回。 */
+  appendedEntries: [] as any[],
 }));
 
 vi.mock("qrcode-terminal", () => ({ default: { generate: vi.fn() } }));
@@ -55,6 +61,10 @@ vi.mock("@wechatbot/wechatbot", async () => {
           throw new Error("send failed");
         }
       }
+    });
+    // 主动推送（ADR-0026 D3）：不经用户任何操作直接发。
+    send = vi.fn(async (_userId: string, _content: any) => {
+      if (h.failPush) throw new Error("token expired");
     });
     sendTyping = vi.fn(async () => {});
     stopTyping = vi.fn(async () => {});
@@ -180,6 +190,18 @@ function makeFakePi() {
     registerTool: vi.fn((tool: any) => tools.push(tool)),
     // 积压超限时整批转存到 TUI（adr/0015）：display 为 true 但不触发 turn。
     sendMessage: vi.fn(),
+    // 桥自己的会话内标记（ADR-0026 的 wechat-undelivered / wechat-refreshed）。
+    // 真实 pi 会把条目落进会话文件，于是随后的 getEntries() 读得到——夹具同样要模拟这一步，
+    // 否则「标记写进去了没有」这类断言会被 mock 的空白骗过。
+    appendEntry: vi.fn((customType: string, data?: any) => {
+      h.appended.push({ customType, data });
+      h.appendedEntries.push({
+        type: "custom",
+        id: `entry-${h.appendedEntries.length + 1}`,
+        customType,
+        data,
+      });
+    }),
   };
   /** 等后台命令 handler 跑完（sendUserMessage 是发后不管，测试需显式等待）。 */
   const flushCommands = async (): Promise<void> => {
@@ -207,6 +229,9 @@ function makeFakeCtx(overrides: any = {}): any {
     compact: vi.fn(),
     // 事件 ctx 没有会话控制方法（pi 1.4）：newSession 只在命令 ctx 上（见 makeFakePi.commandCtx）。
     sessionManager: {
+      // 真实 pi 的 `sessionManager` 是 `ReadonlySessionManager`，`getBranch()` 是必有成员；
+      // 桥的未送达状态只读它（ADR-0026 D2），替身必须能表达，否则测的不是生产那条路。
+      getBranch: vi.fn(() => []),
       getEntries: vi.fn(() => []),
       // 微信名单用会话文件路径做身份（ADR-0018）；给稳定路径，用例可覆写。
       getSessionFile: vi.fn(() => "/sessions/current.jsonl"),
@@ -276,6 +301,9 @@ beforeEach(() => {
   h.failSeparator = false;
   h.failSeparatorTimes = 0;
   h.loginNeedsQr = false;
+  h.failPush = false;
+  h.appended.length = 0;
+  h.appendedEntries.length = 0;
   vi.mocked(qrTerminal.generate).mockClear();
   vi.mocked(stat).mockReset();
   vi.mocked(writeFile).mockReset();
@@ -2906,6 +2934,9 @@ function mockFiles(files: Record<string, string>): void {
     for (const [suffix, content] of Object.entries(files)) {
       if (p.endsWith(suffix)) return content;
     }
+    // 这些用例测的是会话导航与消息完整性，不测过期淘汰：默认把窗口关掉，
+    // 免得夹具里 1970 年的时间戳在启动那次过期淘汰时被判死（ADR-0025 的专用用例自己开窗口）。
+    if (p.endsWith("wechatbot.json")) return JSON.stringify({ rosterTtlDays: 0 });
     throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
   });
 }
@@ -4400,5 +4431,1296 @@ describe("停止条件与重连边界（ADR-0019 / 0020 / 0021）", () => {
       .mock.calls.filter((c: any[]) => c[1]?.deliverAs === "followUp");
     expect(turns).toHaveLength(1); // 不再被残留请求无限期暂存
     expect(commandCtx.switchSession).not.toHaveBeenCalled();
+  });
+});
+
+// ── 过期淘汰与未送达回复（ADR-0025 / ADR-0026）────────────────────────
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function entriesCtx(
+  entries: () => any[],
+  sessionFile: string = CURRENT,
+  overrides: any = {},
+): any {
+  return makeFakeCtx({
+    sessionManager: {
+      // 会话条目 + 桥自己追加的自定义条目（真实 pi 里两者在同一个分支里）。
+      getBranch: vi.fn(() => [...entries(), ...h.appendedEntries]),
+      getEntries: vi.fn(() => [...entries(), ...h.appendedEntries]),
+      getSessionFile: vi.fn(() => sessionFile),
+    },
+    ...overrides,
+  });
+}
+
+function assistantEntry(id: string, text: string): any {
+  return { type: "message", id, message: { role: "assistant", content: [{ type: "text", text }] } };
+}
+
+function userEntry(id: string, text: string): any {
+  return { type: "message", id, message: { role: "user", content: text } };
+}
+
+describe("名单过期淘汰（ADR-0025）", () => {
+  beforeEach(() => installFakeConfirmGate());
+
+  it("启动时按 TTL 移出长期未活跃的会话，日志记条数", async () => {
+    const stale = Date.now() - 30 * DAY_MS;
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: Date.now() },
+        { path: OTHER, at: stale },
+      ]),
+      "wechatbot.json": JSON.stringify({ rosterTtlDays: 7 }),
+    });
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    const expired = h.logCalls.find((c) => c.event === "roster expired");
+    expect(expired?.data).toMatchObject({ count: 1, ttlDays: 7, trigger: "startup" });
+    // 落盘的名单里不再有那条；当前会话仍在。
+    const written = vi
+      .mocked(writeFile)
+      .mock.calls.map((c) => String(c[1]))
+      .filter((text) => text.includes("wechat-roster") || text.includes(CURRENT));
+    const rosterWrite = written.find((text) => text.includes("workspaces"));
+    expect(rosterWrite).toBeDefined();
+    expect(rosterWrite).not.toContain(OTHER);
+    expect(rosterWrite).toContain(CURRENT);
+    // 旧格式文件（没有 `initialized`）+ 超期条目：迁移与过期淘汰同一次里完成，
+    // 迁移结果不能被过期淘汰抹掉（ADR-0025 D3 的顺序约束）。
+    expect(rosterWrite).toContain('"initialized": true');
+  });
+
+  it("手动 `/wechat` 连接时，过期淘汰用的是**配置里**的窗口而不是默认 7 天", async () => {
+    // 这条专门守「配置未载入就用默认 TTL 扫」的回归：条目只陈旧 10 天，
+    // 默认 7 天会判死，配置的 14 天必须留下它——两种值在同一条用例里可区分。
+    const stale = Date.now() - 10 * DAY_MS;
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: Date.now() },
+        { path: OTHER, at: stale },
+      ]),
+      "wechatbot.json": JSON.stringify({ rosterTtlDays: 14 }),
+    });
+    const { pi, commands } = makeFakePi();
+    await connect(pi, commands, makeFakeCtx());
+
+    expect(h.logCalls.some((c) => c.event === "roster expired")).toBe(false);
+    const rosterWrite = vi
+      .mocked(writeFile)
+      .mock.calls.map((c) => String(c[1]))
+      .find((text) => text.includes("workspaces"));
+    // 没被淘汰就不写盘；即便写了，也必须仍含那条。
+    if (rosterWrite) expect(rosterWrite).toContain(OTHER);
+  });
+
+  it("`session_start` 路径同样先读配置再过期淘汰（配置晚于过期淘汰就会误移出）", async () => {
+    // 不走 `/wechat` 命令：只触发会话启动那一条路径。两条入口都有各自的重载顺序，
+    // 只测其中一条，另一条被改坏时不会有任何红灯。
+    const stale = Date.now() - 10 * DAY_MS;
+    mockFiles({
+      "wechat-roster.json": rosterFile(
+        [
+          { path: CURRENT, at: Date.now() },
+          { path: OTHER, at: stale },
+        ],
+        { enabled: false },
+      ),
+      "wechatbot.json": JSON.stringify({ rosterTtlDays: 14 }),
+    });
+    const { pi, handlers } = makeFakePi();
+    wechatBridge(pi);
+    await fire(handlers, "session_start", {}, makeFakeCtx());
+
+    expect(h.logCalls.some((c) => c.event === "roster expired")).toBe(false);
+  });
+
+  it("判据用真实 mtime：`lastVisitedAt` 很旧但文件刚写过 → 保留（顺手守毫秒/秒单位）", async () => {
+    // 其它用例里 `stat` 是被 mock 的，返回的对象没有 `mtimeMs`——于是「按文件活跃」这条路径
+    // 永远走「读不到」的兜底分支，毫秒/秒混用这类错（st_mtime 是秒、Date.now() 是毫秒）
+    // 一个用例都发现不了。这里用真实文件与真实 `stat` 走一遍。
+    const realFs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const dir = await realFs.mkdtemp("/tmp/wechat-mtime-");
+    const freshFile = `${dir}/fresh.jsonl`;
+    const oldFile = `${dir}/old.jsonl`;
+    await realFs.writeFile(freshFile, "{}\n");
+    await realFs.writeFile(oldFile, "{}\n");
+    const ancient = Date.now() - 90 * DAY_MS;
+    await realFs.utimes(oldFile, new Date(ancient), new Date(ancient));
+    const realStat = realFs.stat;
+
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: Date.now() },
+        { path: freshFile, at: ancient },
+        { path: oldFile, at: ancient },
+      ]),
+      "wechatbot.json": JSON.stringify({ rosterTtlDays: 7 }),
+    });
+    vi.mocked(stat).mockImplementation(async (target: any) => realStat(String(target)));
+
+    const { pi, commands } = makeFakePi();
+    await connect(pi, commands, makeFakeCtx());
+
+    const expired = h.logCalls.find((c) => c.event === "roster expired");
+    // 只有 oldFile 该走；freshFile 的文件时间刚写过 → 算活跃（ADR-0025 D2）。
+    expect(expired?.data).toMatchObject({ count: 1 });
+    expect(expired?.data.labels).toEqual([oldFile]);
+
+    await realFs.rm(dir, { recursive: true, force: true });
+    vi.mocked(stat).mockImplementation(async () => ({ isFile: () => true, isDirectory: () => true }) as any);
+  });
+
+  it("窗口为 0（关闭）时一条都不动", async () => {
+    const stale = Date.now() - 30 * DAY_MS;
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: Date.now() },
+        { path: OTHER, at: stale },
+      ]),
+      "wechatbot.json": JSON.stringify({ rosterTtlDays: 0 }),
+    });
+    const { pi, commands } = makeFakePi();
+    await connect(pi, commands, makeFakeCtx());
+    expect(h.logCalls.some((c) => c.event === "roster expired")).toBe(false);
+  });
+
+  it("过期淘汰时名单写盘失败：菜单照常展示，只记日志", async () => {
+    const stale = Date.now() - 30 * DAY_MS;
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: Date.now() },
+        { path: OTHER, at: stale },
+      ]),
+      "wechatbot.json": JSON.stringify({ rosterTtlDays: 7 }),
+    });
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    failRosterWrites(); // 名单写盘注入失败
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/resume"));
+    // 写盘失败不影响菜单，也不抛错给用户。
+    expect(replyTexts().some((t) => t.includes("可恢复的会话"))).toBe(true);
+    // 「只记日志」是 D3 对失败路径的全部交代：内存照改（不回滚），错误由 store 上报。
+    expect(h.logCalls.some((c) => c.event === "roster store error")).toBe(true);
+  });
+
+  it("打开 /resume 前再扫一次，脚注只出现一次并指路 /history", async () => {
+    const stale = Date.now() - 30 * DAY_MS;
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: Date.now() },
+        { path: OTHER, at: stale },
+      ]),
+      // 启动时窗口是关的：把淘汰留到菜单那一刻，验证 D3 的第二个时机。
+      "wechatbot.json": JSON.stringify({ rosterTtlDays: 0 }),
+    });
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+
+    // 用户在面板里把窗口从「关闭」改成 7 天：配置在会话开始时重载，过期淘汰留到下一次菜单。
+    vi.mocked(readFile).mockImplementation(async (path: any) => {
+      const p = String(path);
+      if (p.endsWith("wechat-roster.json")) {
+        return rosterFile([
+          { path: CURRENT, at: Date.now() },
+          { path: OTHER, at: stale },
+        ]);
+      }
+      if (p.endsWith("wechatbot.json")) return JSON.stringify({ rosterTtlDays: 7 });
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    });
+    await fire(handlers, "session_start", {}, ctx);
+
+    vi.mocked(bot().send).mockClear();
+    await bot().onMessageCb(makeMsg("/resume"));
+    expect(h.logCalls.find((c) => c.event === "roster expired")?.data).toMatchObject({
+      trigger: "menu",
+    });
+    // D6：过期淘汰不单独推送微信，只在菜单底部提一句。
+    expect(bot().send).not.toHaveBeenCalled();
+    const menu = replyTexts().find((t) => t.includes("可恢复的会话"))!;
+    expect(menu).toContain("已清理 1 条长期未用会话");
+    expect(menu).toContain("/history");
+
+    await bot().onMessageCb(makeMsg("/resume"));
+    const menus = replyTexts().filter((t) => t.includes("可恢复的会话"));
+    expect(menus[menus.length - 1]).not.toContain("已清理");
+  });
+
+  it("名单满额时 /new 先过期淘汰再决定：窗外的会话先移出，就不用逼用户去归档", async () => {
+    const stale = Date.now() - 30 * DAY_MS;
+    // 5 条满额，其中一条是窗户外的；当前会话在名单内。
+    // 启动时窗口是关的（否则启动那次过期淘汰就把那条移出了，验不到 /new 这个入口）。
+    const roster = rosterFile([
+      { path: CURRENT, at: Date.now() },
+      { path: "/s/2", at: Date.now() - DAY_MS },
+      { path: "/s/3", at: Date.now() - DAY_MS },
+      { path: "/s/4", at: Date.now() - DAY_MS },
+      { path: "/s/stale", at: stale },
+    ]);
+    mockFiles({
+      "wechat-roster.json": roster,
+      "wechatbot.json": JSON.stringify({ rosterTtlDays: 0 }),
+    });
+    const { pi, handlers, commands, commandCtx } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    expect(h.logCalls.some((c) => c.event === "roster expired")).toBe(false);
+
+    // 用户在面板里把窗口打开，配置在会话开始时重载：过期淘汰留到 /new 那一刻。
+    vi.mocked(readFile).mockImplementation(async (path: any) => {
+      const p = String(path);
+      if (p.endsWith("wechat-roster.json")) return roster;
+      if (p.endsWith("wechatbot.json")) return JSON.stringify({ rosterTtlDays: 7 });
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    });
+    await fire(handlers, "session_start", {}, ctx);
+
+    await bot().onMessageCb(makeMsg("/new"));
+
+    // 不是「已满，请先归档」，而是真的发起了新建。
+    expect(replyTexts().some((t) => t.includes("可恢复名单已满"))).toBe(false);
+    expect(commandCtx.newSession).toHaveBeenCalled();
+    expect(h.logCalls.find((c) => c.event === "roster expired")?.data).toMatchObject({
+      trigger: "menu",
+      count: 1,
+    });
+  });
+
+  it("被淘汰的会话仍可由 /history 检索回来（票 01：只移出名单，不删 pi 会话）", async () => {
+    const stale = Date.now() - 30 * DAY_MS;
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: Date.now() },
+        { path: OTHER, at: stale },
+      ]),
+      "wechatbot.json": JSON.stringify({ rosterTtlDays: 7 }),
+    });
+    // 会话文件还在磁盘上（淘汰不动它），所以能作为 /history 的候选。
+    vi.mocked(SessionManager.list).mockResolvedValue([
+      sessionInfo(OTHER, "聊了发布流程和回滚步骤", { name: "发布流程", modifiedAt: stale }),
+    ] as any);
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    // 启动那次过期淘汰已经把 OTHER 移出名单。
+    expect(h.logCalls.find((c) => c.event === "roster expired")?.data).toMatchObject({
+      trigger: "startup",
+      count: 1,
+    });
+
+    await bot().onMessageCb(makeMsg("/history 发布流程"));
+    // 必须是**候选菜单条目**，不是「没找到与「发布流程」匹配的会话」——后者也含关键词。
+    const menu = replyTexts().find((t) => t.includes("历史会话检索"));
+    expect(menu, replyTexts().join("\n---\n")).toBeDefined();
+    expect(menu).toContain("1. 发布流程");
+
+    // 名单里确实没了它：写盘内容不再包含这条。
+    const rosterWrites = vi
+      .mocked(writeFile)
+      .mock.calls.map((call) => ({ path: String(call[0]), body: String(call[1]) }))
+      // 名单是「写临时文件 + rename」落盘的，所以按路径含名过滤（临时名带 .<uuid>.tmp 后缀）。
+      .filter((w) => w.path.includes("wechat-roster.json"));
+    expect(rosterWrites.length).toBeGreaterThan(0);
+    expect(rosterWrites.some((w) => !w.body.includes(OTHER))).toBe(true);
+  });
+
+  it("打开 /history 前也过期淘汰（ADR-0025 D3 的第三个入口）", async () => {
+    const stale = Date.now() - 30 * DAY_MS;
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: Date.now() },
+        { path: OTHER, at: stale },
+      ]),
+      "wechatbot.json": JSON.stringify({ rosterTtlDays: 0 }),
+    });
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    await connect(pi, commands, ctx);
+    // 启动时窗口是关的：这一遍不该淘汰任何东西。
+    expect(h.logCalls.some((c) => c.event === "roster expired")).toBe(false);
+
+    vi.mocked(readFile).mockImplementation(async (path: any) => {
+      const p = String(path);
+      if (p.endsWith("wechat-roster.json")) {
+        return rosterFile([
+          { path: CURRENT, at: Date.now() },
+          { path: OTHER, at: stale },
+        ]);
+      }
+      if (p.endsWith("wechatbot.json")) return JSON.stringify({ rosterTtlDays: 7 });
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    });
+    await fire(handlers, "session_start", {}, ctx);
+
+    await bot().onMessageCb(makeMsg("/history"));
+    expect(h.logCalls.find((c) => c.event === "roster expired")?.data).toMatchObject({
+      trigger: "menu",
+      count: 1,
+    });
+  });
+});
+
+describe("未送达回复（ADR-0026）", () => {
+  beforeEach(() => installFakeConfirmGate());
+
+  /** 走一遍配对，让推送目标（授权发送者）就位。 */
+  async function connectAndPair(
+    entriesRef: { list: any[] },
+    overrides: any = {},
+    config: unknown = { rosterTtlDays: 30 },
+  ) {
+    mockFiles({
+      "wechat-roster.json": rosterFile([{ path: CURRENT, at: Date.now() }]),
+      // 30 天：面板的设置行必须把这个**值**渲染出来（只断言字符串「名单过期淘汰」
+      // 证明不了接线——行名是常量，配置走错 id 也照样渲染得出来）。
+      "wechatbot.json": JSON.stringify(config),
+    });
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = entriesCtx(() => entriesRef.list, CURRENT, overrides);
+    await connect(pi, commands, ctx);
+    await bot().onMessageCb(makeMsg("先配个对"));
+    await settleWithText(handlers, ctx, "好的");
+    vi.mocked(bot().reply).mockClear();
+    return { pi, handlers, commands, ctx };
+  }
+
+  /**
+   * 一个 run 的正常收尾：`agent_end`（带本次 run 的消息）→ `agent_settled`。
+   * 生产里就是这个顺序；只发 settled 会让「这个 run 产出了什么」无从判断（ADR-0026 D1）。
+   */
+  async function settleWithText(
+    handlers: any,
+    ctx: any,
+    text: string,
+    opts: { aborted?: boolean } = {},
+  ) {
+    await fire(
+      handlers,
+      "agent_end",
+      { messages: [{ role: "assistant", content: [{ type: "text", text }] }] },
+      ctx,
+    );
+    await fire(handlers, "agent_settled", { aborted: opts.aborted === true }, ctx);
+  }
+
+  it("未认领 run 的最后一条正文记为未送达，并立刻推送成功", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+
+    entriesRef.list = [
+      userEntry("u1", "去查一下"),
+      assistantEntry("a1", "已委派给研究员"),
+      assistantEntry("a2", "结果：查到了三件事"),
+    ];
+    await settleWithText(handlers, ctx, "结果：查到了三件事");
+
+    expect(bot().send).toHaveBeenCalledTimes(1);
+    expect(String(vi.mocked(bot().send).mock.calls[0]![1])).toContain("结果：查到了三件事");
+    const recorded = h.appended.find((e) => e.customType === "wechat-undelivered");
+    expect(recorded?.data).toMatchObject({ entryId: "a2" });
+    const delivered = h.appended.find((e) => e.customType === "wechat-refreshed");
+    expect(delivered?.data).toMatchObject({ ids: ["a2"], via: "push" });
+    // 推成功就没有待补发。
+    const statuses = ctx.ui.setStatus.mock.calls.map((c: any[]) => String(c[1]));
+    expect(statuses.some((s: string) => s.includes("pending"))).toBe(false);
+  });
+
+  it("本地输入派生的 run 不进未送达（人在 TUI 前已经看见）", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+
+    entriesRef.list = [assistantEntry("a1", "本地跑的活")];
+    // 模拟本地输入：input 事件 source=interactive → runOrigin=local-input。
+    await fire(handlers, "input", { source: "interactive", text: "本地输入" }, ctx);
+    // 这个 run 确实产出了正文：不推只能是因为来源判定，不能是因为「没正文」。
+    // 用真实 ctx（而不是空 ctx）：否则 `entriesOf` 读不到任何条目，
+    // 「不推」会是因为「找不到正文」而不是「本地输入」，这条用例就白写了。
+    await settleWithText(handlers, ctx, "本地跑的活");
+
+    expect(bot().send).not.toHaveBeenCalled();
+    expect(h.appended.some((e) => e.customType === "wechat-undelivered")).toBe(false);
+  });
+
+  it("微信 turn 还没核销时有别的 run 结算：那段正文照样推，不跟着那个 turn 一起丢", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { pi, handlers, ctx } = await connectAndPair(entriesRef);
+
+    // 用户发了微信消息：pumpTurn 已经把 activeTurn 置上，但 `input` 事件始终没来
+    // （pi 启动前压缩、无模型等原因），claim 因此没被核销。
+    vi.mocked(pi.sendUserMessage).mockImplementationOnce(async () => {});
+    await bot().onMessageCb(makeMsg("去查一下"));
+    expect(pi.sendUserMessage).toHaveBeenCalled();
+    vi.mocked(bot().send).mockClear();
+    vi.mocked(bot().reply).mockClear();
+
+    // 此刻 org 回流的那次 run 结算：它不是我们派的那个 turn。
+    entriesRef.list = [userEntry("u1", "去查一下"), assistantEntry("a1", "委派结果：三条")];
+    await settleWithText(handlers, ctx, "委派结果：三条");
+
+    expect(bot().send).toHaveBeenCalledTimes(1);
+    expect(String(vi.mocked(bot().send).mock.calls[0]![1])).toContain("委派结果：三条");
+    expect(h.appended.some((e) => e.customType === "wechat-undelivered")).toBe(true);
+  });
+
+  it("未授权发送者的入站不触发补发：待补正文只送授权用户（ADR-0010 的门在补发之前）", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+    h.failPush = true;
+    entriesRef.list = [assistantEntry("a1", "委派结果：机密")];
+    await settleWithText(handlers, ctx, "委派结果：机密");
+    h.failPush = false;
+    expect(h.appended.filter((e) => e.data?.via === "catchup")).toHaveLength(0);
+
+    // 陌生人发消息：白名单直接丢弃，**不应该**借这条入站把待补正文发给陌生人。
+    vi.mocked(bot().reply).mockClear();
+    await bot().onMessageCb(makeMsg("在吗", { userId: "stranger" }));
+
+    expect(replyTexts()).toEqual([]);
+    expect(h.appended.filter((e) => e.data?.via === "catchup")).toHaveLength(0);
+    expect(h.logCalls.some((c) => c.event === "message dropped — sender not authorized")).toBe(true);
+
+    // 授权用户发一句，才补发。
+    await bot().onMessageCb(makeMsg("在吗"));
+    expect(replyTexts()[0]).toContain("委派结果：机密");
+  });
+
+  it("写标记失败也不能挡住结算：正文照样推，状态栏照样刷，错误只记日志", async () => {
+    // pi 的 appendCustomEntry 在持久化失败时会回滚并抛异常（磁盘满 / 会话目录只读）。
+    // 那种时候结算路径必须继续走完——否则排队中的微信消息不会被推进、状态栏也不会刷新。
+    const entriesRef = { list: [] as any[] };
+    const { pi, handlers, ctx } = await connectAndPair(entriesRef);
+    vi.mocked(pi.appendEntry).mockImplementation(() => {
+      throw new Error("disk full");
+    });
+    entriesRef.list = [assistantEntry("a1", "委派结果：三条")];
+
+    const before = ctx.ui.setStatus.mock.calls.length;
+    await settleWithText(handlers, ctx, "委派结果：三条");
+
+    // 正文仍然推出去（这是用户唯一能拿到结果的机会）
+    expect(bot().send).toHaveBeenCalled();
+    expect(replyTexts()).toEqual([]); // 推送走 bot.send，不是 reply
+    // 结算没有被中断：状态栏在结算末尾被刷新
+    expect(ctx.ui.setStatus.mock.calls.length).toBeGreaterThan(before);
+    expect(
+      h.logCalls.some((c) => c.event === "undelivered mark not persisted — 这条没有兜底凭据"),
+    ).toBe(true);
+    expect(h.appended.some((e) => e.customType === "wechat-undelivered")).toBe(false);
+  });
+
+  it("推送成功但记账失败：日志记 pushed 而不是 push failed（不谎报为窗口问题）", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { pi, handlers, ctx } = await connectAndPair(entriesRef);
+    // 只让「已送达」这一笔写失败：标记那条要写成功，否则走的是上一条用例的路径。
+    vi.mocked(pi.appendEntry).mockImplementation((customType: string, data?: any) => {
+      if (customType === "wechat-refreshed") throw new Error("disk full");
+      h.appended.push({ customType, data });
+    });
+    entriesRef.list = [assistantEntry("a1", "委派结果：三条")];
+
+    await settleWithText(handlers, ctx, "委派结果：三条");
+
+    expect(bot().send).toHaveBeenCalled();
+    expect(h.logCalls.some((c) => c.event === "undelivered pushed")).toBe(true);
+    expect(h.logCalls.some((c) => c.event === "undelivered push failed")).toBe(false);
+    expect(
+      h.logCalls.some(
+        (c) => c.event === "undelivered push bookkeeping failed — 下次补发会重发这一条",
+      ),
+    ).toBe(true);
+  });
+
+  it("被取消的 run 不推：esc 掉的半截话不该发到手机", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+    entriesRef.list = [assistantEntry("a1", "我先看一下……")];
+    await settleWithText(handlers, ctx, "我先看一下……", { aborted: true });
+
+    expect(bot().send).not.toHaveBeenCalled();
+    expect(h.appended.some((e) => e.customType === "wechat-undelivered")).toBe(false);
+    expect(
+      h.logCalls.some((c) => c.event === "undelivered skipped — run was aborted"),
+    ).toBe(true);
+  });
+
+  it("没有推送目标时只立案不推，下一次入站再补发（结果不会因为没目标就丢）", async () => {
+    // 不配对、也没有任何入站：`pushTargetUserId()` 拿不到 userId。
+    mockFiles({ "wechat-roster.json": rosterFile([{ path: CURRENT, at: Date.now() }]) });
+    const entriesRef = { list: [] as any[] };
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = entriesCtx(() => entriesRef.list, CURRENT);
+    await connect(pi, commands, ctx);
+
+    entriesRef.list = [assistantEntry("a1", "委派结果：三条")];
+    await settleWithText(handlers, ctx, "委派结果：三条");
+
+    expect(bot().send).not.toHaveBeenCalled();
+    expect(h.appended.some((e) => e.customType === "wechat-undelivered")).toBe(true);
+
+    // 入站报文带来 userId 与新鲜 token：先把那条结果补上。
+    vi.mocked(bot().reply).mockClear();
+    await bot().onMessageCb(makeMsg("在吗"));
+    expect(replyTexts()[0]).toContain("委派结果：三条");
+  });
+
+  it("补发中途失败：已送的那条记账、失败那条与后面的一条都不记账（下次接着补）", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+    h.failPush = true;
+    // 三次独立的未认领 run：每次结算时会话里最新的一条正文就是这次 run 的最后一句。
+    entriesRef.list = [assistantEntry("a1", "第一条")];
+    await settleWithText(handlers, ctx, "第一条");
+    entriesRef.list = [assistantEntry("a1", "第一条"), assistantEntry("a2", "第二条")];
+    await settleWithText(handlers, ctx, "第二条");
+    entriesRef.list = [
+      assistantEntry("a1", "第一条"),
+      assistantEntry("a2", "第二条"),
+      assistantEntry("a3", "第三条"),
+    ];
+    await settleWithText(handlers, ctx, "第三条");
+    h.failPush = false;
+
+    // 第一条照常送出，第二条发失败 → **在这里停住，第三条这一轮不许发**。
+    vi.mocked(bot().reply).mockClear();
+    vi.mocked(bot().reply).mockImplementation(async (_msg: any, content: any) => {
+      if (String(content).includes("第二条")) throw new Error("send failed");
+    });
+    await bot().onMessageCb(makeMsg("/refresh"));
+
+    const catchup = h.appended.filter((e) => e.data?.via === "catchup");
+    expect(catchup.some((e) => (e.data!.ids as string[]).includes("a1"))).toBe(true);
+    expect(catchup.some((e) => (e.data!.ids as string[]).includes("a2"))).toBe(false);
+    expect(catchup.some((e) => (e.data!.ids as string[]).includes("a3"))).toBe(false);
+    expect(replyTexts().some((t) => t.includes("未送达回复补发失败"))).toBe(true);
+    expect(replyTexts().some((t) => t.includes("第三条"))).toBe(false);
+
+    // 恢复后下一次补发按顺序把剩下的两条补上。
+    vi.mocked(bot().reply).mockImplementation(async () => {});
+    vi.mocked(bot().reply).mockClear();
+    await bot().onMessageCb(makeMsg("/refresh"));
+    const after = replyTexts();
+    expect(after.some((t) => t.includes("第二条"))).toBe(true);
+    expect(after.some((t) => t.includes("第三条"))).toBe(true);
+  });
+
+  it("未认领 run 没产出正文时不推：否则会把上一条已回复的内容再发一遍", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+
+    // 会话里最后一条正文是**上一次**已经回给用户的；这次 run 只跑了工具调用。
+    entriesRef.list = [assistantEntry("a1", "上一条已经回过的内容")];
+    await fire(
+      handlers,
+      "agent_end",
+      { messages: [{ role: "assistant", content: [{ type: "toolCall", id: "t1" }] }] },
+      ctx,
+    );
+    await fire(handlers, "agent_settled", {}, ctx);
+
+    expect(bot().send).not.toHaveBeenCalled();
+    expect(h.appended.some((e) => e.customType === "wechat-undelivered")).toBe(false);
+    const skipped = h.logCalls.find(
+      (c) => c.event === "undelivered skipped — run produced no assistant text",
+    );
+    expect(skipped).toBeDefined();
+    // 级别也钉住：桥的 logger 阈值是 info，debug 写不进 `~/.pi/logs/wechat_<日期>.log`，
+    // 而 README 的 UAT 步骤（「日志出现这一行」）与 ADR-0026 的排障判据都依赖它落盘。
+    expect(skipped?.level).toBe("info");
+  });
+
+  it("先写标记再推送：推送过程中标记已经落进会话（崩溃才不会两头空）", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+    entriesRef.list = [assistantEntry("a1", "委派结果：三条")];
+
+    let marksAtPushTime = -1;
+    vi.mocked(bot().send).mockImplementation(async () => {
+      marksAtPushTime = h.appended.filter((e) => e.customType === "wechat-undelivered").length;
+    });
+
+    await settleWithText(handlers, ctx, "委派结果：三条");
+
+    expect(marksAtPushTime).toBe(1);
+  });
+
+  it("标记日志里的 preview 脱敏：超长正文截到 80 字以内、单行", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+    const long = `第一行\n第二行 ${"细".repeat(300)}`;
+    entriesRef.list = [assistantEntry("a1", long)];
+    await settleWithText(handlers, ctx, long);
+
+    const recorded = h.logCalls.find((c) => c.event === "undelivered recorded");
+    const preview = String(recorded?.data?.preview ?? "");
+    expect(preview.length).toBeGreaterThan(0);
+    // 80 字正文 + 截断省略号 = 81（与 textPreviewFor 的既有口径一致，见 bridge-state.test.ts）。
+    expect(preview.length).toBeLessThanOrEqual(81);
+    expect(preview).not.toContain("\n");
+  });
+
+  it("推送失败：标记保留、状态栏显示 +1 pending，下一次入站先补发", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+    h.failPush = true;
+
+    entriesRef.list = [assistantEntry("a1", "委派结果：三条")];
+    await settleWithText(handlers, ctx, "委派结果：三条");
+
+    expect(h.logCalls.some((c) => c.event === "undelivered push failed")).toBe(true);
+    expect(h.appended.filter((e) => e.customType === "wechat-refreshed")).toHaveLength(0);
+    const statuses = ctx.ui.setStatus.mock.calls.map((c: any[]) => String(c[1]));
+    expect(statuses.some((s: string) => s.includes("+1 pending"))).toBe(true);
+
+    // 入站那一刻补发：先送出未送达正文，再处理本轮。
+    vi.mocked(bot().reply).mockClear();
+    await bot().onMessageCb(makeMsg("在吗"));
+
+    const replies = replyTexts();
+    expect(replies[0]).toContain("委派结果：三条");
+    expect(h.logCalls.some((c) => c.event === "undelivered flushed" && c.data?.trigger === "inbound")).toBe(true);
+    const delivered = h.appended.filter((e) => e.customType === "wechat-refreshed");
+    expect(delivered.some((e) => e.data?.via === "catchup")).toBe(true);
+  });
+
+  it("stop 不被补发挡住：中止动作不会被一整轮补发排在后面（ADR-0021）", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+    h.failPush = true;
+    entriesRef.list = [assistantEntry("a1", "委派结果：三条")];
+    await settleWithText(handlers, ctx, "委派结果：三条");
+    vi.mocked(bot().reply).mockClear();
+
+    // 场景：桥看着像卡住（其实还挂着待补发），用户先敲 stop。
+    await bot().onMessageCb(makeMsg("stop"));
+    expect(replyTexts().some((t) => t.includes("委派结果：三条"))).toBe(false);
+    expect(
+      h.logCalls.some(
+        (c) => c.event === "undelivered flushed" && c.data?.trigger === "inbound",
+      ),
+    ).toBe(false);
+
+    // 中止不被挡，但补发并没有丢：下一条普通消息照常把它送出去（而且排在前面）。
+    vi.mocked(bot().reply).mockClear();
+    await bot().onMessageCb(makeMsg("在吗"));
+    expect(replyTexts()[0]).toContain("委派结果：三条");
+  });
+
+  it("/refresh 被关掉时不豁免入站补发：那条报文自己送不出东西，就别拦着补发", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef, {}, {
+      rosterTtlDays: 30,
+      commands: { refresh: "off" },
+    });
+    h.failPush = true;
+    entriesRef.list = [assistantEntry("a1", "委派结果：三条")];
+    await settleWithText(handlers, ctx, "委派结果：三条");
+    vi.mocked(bot().reply).mockClear();
+
+    await bot().onMessageCb(makeMsg("/refresh"));
+    const replies = replyTexts();
+    // 先补发正文，再回「命令未启用」——顺序与「先补发、再处理本条」一致。
+    expect(replies[0]).toContain("委派结果：三条");
+    expect(replies.some((t) => t.includes("未在微信端启用"))).toBe(true);
+  });
+
+  it("/refresh：没有未送达时明确回答，不静默，且不产生 Turn", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { pi } = await connectAndPair(entriesRef);
+    vi.mocked(pi.sendUserMessage).mockClear();
+
+    await bot().onMessageCb(makeMsg("/refresh"));
+    expect(replyTexts().some((t) => t.includes("没有未送达的回复"))).toBe(true);
+    // 原生命令按 ADR-0007 自己处理，不写进 pi 对话历史。
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+  });
+
+  it("/refresh：把待补发的按顺序送出，再发一次就说没有了", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+    // 两次未认领 run，各产出一条正文（一个 run 只算最后一条，见 ADR-0026 D1）。
+    h.failPush = true;
+    entriesRef.list = [assistantEntry("a1", "第一条结果")];
+    await settleWithText(handlers, ctx, "第一条结果");
+    entriesRef.list = [assistantEntry("a1", "第一条结果"), assistantEntry("a2", "第二条结果")];
+    await settleWithText(handlers, ctx, "第二条结果");
+    h.failPush = false;
+    vi.mocked(bot().reply).mockClear();
+
+    await bot().onMessageCb(makeMsg("/refresh"));
+    const replies = replyTexts();
+    expect(replies).toHaveLength(2);
+    expect(replies[0]).toContain("第一条结果");
+    expect(replies[1]).toContain("第二条结果");
+    // 推与补共用同一份已送账单：再补一次不该重发。
+    await bot().onMessageCb(makeMsg("/refresh"));
+    expect(replyTexts().slice(2).some((t) => t.includes("没有未送达的回复"))).toBe(true);
+  });
+
+  it("补发失败：保留标记并给一条 [bridge] 失败通知，恢复后仍能补上", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+    h.failPush = true;
+    entriesRef.list = [assistantEntry("a1", "委派结果：三条")];
+    await settleWithText(handlers, ctx, "委派结果：三条");
+    h.failPush = false;
+
+    // 只让「模型正文」这次发失败，`[bridge]` 通知照常送达。
+    vi.mocked(bot().reply).mockClear();
+    vi.mocked(bot().reply).mockImplementation(async (_msg: any, content: any) => {
+      if (String(content).includes("委派结果")) throw new Error("send failed");
+    });
+
+    await bot().onMessageCb(makeMsg("/refresh"));
+
+    const replies = replyTexts();
+    expect(replies.some((t) => t.includes("未送达回复补发失败"))).toBe(true);
+    expect(h.logCalls.some((c) => c.event === "undelivered flush failed")).toBe(true);
+    // 没送成功就不写已送账单：恢复后还能再补。
+    expect(h.appended.filter((e) => e.data?.via === "catchup")).toHaveLength(0);
+
+    vi.mocked(bot().reply).mockImplementation(async () => {});
+    vi.mocked(bot().reply).mockClear();
+    await bot().onMessageCb(makeMsg("/refresh"));
+    expect(replyTexts()[0]).toContain("委派结果：三条");
+    expect(h.appended.some((e) => e.data?.via === "catchup")).toBe(true);
+  });
+
+  it("标记指向的正文已被裁剪 → 按已处理记账，不无限挂着", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+    h.failPush = true;
+    entriesRef.list = [userEntry("u1", "去查一下"), assistantEntry("a1", "委派结果：三条")];
+    await settleWithText(handlers, ctx, "委派结果：三条");
+    h.failPush = false;
+    // 模拟 compaction 把那条正文裁掉：会话里找不到 entryId 了。
+    entriesRef.list = [userEntry("u1", "去查一下")];
+    vi.mocked(bot().reply).mockClear();
+
+    await bot().onMessageCb(makeMsg("/refresh"));
+
+    const settled = h.appended.filter((e) => e.data?.via === "catchup");
+    expect(settled.some((e) => (e.data!.ids as string[]).includes("a1"))).toBe(true);
+    const statuses = ctx.ui.setStatus.mock.calls.map((c: any[]) => String(c[1]));
+    expect(statuses[statuses.length - 1]).not.toContain("pending");
+  });
+
+  it("超过 20 条：只补最近 20 条，并附一条 [bridge] 说明被挤掉的数量", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+    h.failPush = true;
+    // 21 次未认领 run，每次多一条正文 → 21 条待补发。
+    for (let i = 1; i <= 21; i++) {
+      entriesRef.list = Array.from({ length: i }, (_, k) =>
+        assistantEntry(`a${k + 1}`, `第 ${k + 1} 条结果`),
+      );
+      await settleWithText(handlers, ctx, `第 ${i} 条结果`);
+    }
+    vi.mocked(bot().reply).mockClear();
+
+    await bot().onMessageCb(makeMsg("/refresh"));
+
+    const replies = replyTexts();
+    expect(replies).toHaveLength(21); // 20 条正文 + 1 条说明
+    expect(replies[0]).toContain("第 2 条结果"); // 最早的 1 条被挤掉
+    expect(replies[20]).toContain("还有 1 条较早的未送达回复未发送");
+    // 文案要同时给出两条取回路径：敲 /refresh，或在微信里说句话（后者才是零摩擦的那条）。
+    expect(replies[20]).toContain("再发 /refresh");
+    expect(replies[20]).toContain("在微信里发一句话");
+
+    // 被挤掉的那条不是丢了，只是这一批没送：再发一次 /refresh 就轮到它。
+    await bot().onMessageCb(makeMsg("/refresh"));
+    const after = replyTexts().slice(21);
+    expect(after).toHaveLength(1);
+    expect(after[0]).toContain("第 1 条结果");
+  });
+
+  it("关掉 /refresh 时，超限说明不再引导用户敲那条命令（它只会回“未启用”）", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(
+      entriesRef,
+      {},
+      { rosterTtlDays: 30, commands: { refresh: "off" } },
+    );
+    h.failPush = true;
+    for (let i = 1; i <= 21; i++) {
+      entriesRef.list = Array.from({ length: i }, (_, k) =>
+        assistantEntry(`a${k + 1}`, `第 ${k + 1} 条结果`),
+      );
+      await settleWithText(handlers, ctx, `第 ${i} 条结果`);
+    }
+    h.failPush = false;
+    vi.mocked(bot().reply).mockClear();
+
+    // 入站正文也会补发（不依赖 /refresh 是否启用）。
+    await bot().onMessageCb(makeMsg("在吗"));
+
+    const overflow = replyTexts().find((t) => t.includes("超过单次上限"));
+    expect(overflow).toBeDefined();
+    expect(overflow!).toContain("在微信里发一句话");
+    expect(overflow!).not.toContain("/refresh");
+  });
+
+  it("有活动轮次时 /refresh 先补发再附进度，不打断 run", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef, { isIdle: vi.fn(() => false) });
+    h.failPush = true;
+    entriesRef.list = [assistantEntry("a1", "委派结果：三条")];
+    await settleWithText(handlers, ctx, "委派结果：三条");
+    h.failPush = false;
+    vi.mocked(bot().reply).mockClear();
+
+    await bot().onMessageCb(makeMsg("/refresh"));
+
+    const replies = replyTexts();
+    expect(replies[0]).toContain("委派结果：三条");
+    expect(replies[1]).toContain("当前轮次仍在跑");
+    expect(ctx.abort).not.toHaveBeenCalled(); // 不打断
+  });
+
+  it("推送进行中的条目不会被同一时刻的入站补发重复发送（重复投递竞态）", async () => {
+    // 场景：先有一条推送失败的 A（待补发），随后某个 run 结算写下了 B 的标记并开始推送；
+    // 在 B 的推送还没落地时用户发来一句话——如果没有「在飞」登记，B 会被补发再送一遍。
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+
+    h.failPush = true;
+    entriesRef.list = [assistantEntry("a1", "A 的正文：先失败的那条")];
+    await settleWithText(handlers, ctx, "A 的正文：先失败的那条");
+    h.failPush = false;
+
+    let release!: () => void;
+    vi.mocked(bot().send).mockImplementation(
+      () => new Promise<void>((resolve) => (release = resolve)),
+    );
+
+    entriesRef.list = [
+      assistantEntry("a1", "A 的正文：先失败的那条"),
+      assistantEntry("b1", "B 的正文：刚结算、正在推送"),
+    ];
+    const settling = settleWithText(handlers, ctx, "B 的正文：刚结算、正在推送");
+    await new Promise((resolve) => setTimeout(resolve, 0)); // 等结算写到推送那一步（推送挂在上面）
+    // 前提校验：标记确实已经落盘（否则这条用例只是「没有待补发」而已）
+    expect(h.appended.some((e) => e.customType === "wechat-undelivered" && e.data?.entryId === "b1")).toBe(true);
+
+    vi.mocked(bot().reply).mockClear();
+    await bot().onMessageCb(makeMsg("在吗，顺便问一句"));
+
+    const replies = replyTexts();
+    expect(replies.some((t) => t.includes("A 的正文"))).toBe(true); // 待补的照发
+    expect(replies.some((t) => t.includes("B 的正文"))).toBe(false); // 在飞的不重发
+
+    release();
+    await settling;
+  });
+
+  it("/refresh 补发失败时不再补一句「没有未送达」（两句会自相矛盾）", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+    h.failPush = true;
+    entriesRef.list = [assistantEntry("a1", "委派结果：三条")];
+    await settleWithText(handlers, ctx, "委派结果：三条");
+    h.failPush = false;
+    vi.mocked(bot().reply).mockClear();
+
+    // 只让第一条（补发正文）失败，失败通知与后续回复要能发出去。
+    let calls = 0;
+    const realReply = vi.mocked(bot().reply).getMockImplementation();
+    vi.mocked(bot().reply).mockImplementation(async (msg: any, content: any) => {
+      calls += 1;
+      if (calls === 1) throw new Error("send failed");
+      return realReply?.(msg, content);
+    });
+
+    await bot().onMessageCb(makeMsg("/refresh"));
+
+    const replies = replyTexts();
+    expect(replies.some((t) => t.includes("补发失败"))).toBe(true);
+    // 关键：已经有了「补发失败，仍保留」就不该再说「没有未送达的回复。」——那是自相矛盾。
+    expect(replies.some((t) => t.includes("没有未送达"))).toBe(false);
+  });
+
+  it("/status 在手机上能看到待补发条数（补发失败时才有东西可看）", async () => {
+    // `/status` 默认关（ADR-0007），要看它得先打开。
+    mockFiles({
+      "wechat-roster.json": rosterFile([{ path: CURRENT, at: Date.now() }]),
+      "wechatbot.json": JSON.stringify({ commands: { status: "on" } }),
+    });
+    const entriesRef = { list: [] as any[] };
+    const { pi, handlers, commands } = makeFakePi();
+    const ctx = entriesCtx(() => entriesRef.list, CURRENT);
+    await connect(pi, commands, ctx);
+    await bot().onMessageCb(makeMsg("先配个对"));
+    await settleWithText(handlers, ctx, "好的");
+
+    h.failPush = true;
+    entriesRef.list = [assistantEntry("a1", "委派结果：三条")];
+    await settleWithText(handlers, ctx, "委派结果：三条");
+    h.failPush = false;
+
+    // 让「补发那条正文」失败：否则入站会先补发成功，状态自然回到 none。
+    vi.mocked(bot().reply).mockImplementation(async (_msg: any, content: any) => {
+      if (String(content).includes("委派结果")) throw new Error("send failed");
+    });
+    vi.mocked(bot().reply).mockClear();
+    await bot().onMessageCb(makeMsg("/status"));
+    expect(replyTexts().some((t) => t.includes("Undelivered: 1 pending"))).toBe(true);
+    // 待补发这一行必须告诉用户两条路：敲 /refresh，或在微信里发消息（后者零摩擦）。
+    expect(
+      replyTexts().some(
+        (t) => t.includes("Undelivered: 1 pending") && t.includes("any WeChat message"),
+      ),
+    ).toBe(true);
+
+    // 补发成功之后就是 none。
+    vi.mocked(bot().reply).mockImplementation(async () => {});
+    vi.mocked(bot().reply).mockClear();
+    await bot().onMessageCb(makeMsg("/status"));
+    expect(replyTexts().some((t) => t.includes("Undelivered: none"))).toBe(true);
+  });
+
+  it("停在 /resume 选单时发 /refresh：结束选择、照样补发（不被当成「无效选项」吞掉）", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+
+    // 先让 /resume 的选单挂起来（有待选时，普通正文会被当成选项）。
+    await bot().onMessageCb(makeMsg("/resume"));
+    expect(replyTexts().some((t) => t.includes("可恢复的会话"))).toBe(true);
+
+    // 选单挂着的时候才出现未送达（否则 /resume 那条入站会先把它补掉——这正是 D3 的设计）。
+    h.failPush = true;
+    entriesRef.list = [assistantEntry("a1", "委派结果：三条")];
+    await settleWithText(handlers, ctx, "委派结果：三条");
+    h.failPush = false;
+    vi.mocked(bot().reply).mockClear();
+
+    await bot().onMessageCb(makeMsg("/refresh"));
+
+    const replies = replyTexts();
+    // 先补发正文，且**不**出现「无效选择」之类的吞掉提示。
+    expect(replies[0]).toContain("委派结果：三条");
+    expect(replies.some((t) => t.includes("可恢复的会话"))).toBe(false);
+    expect(h.logCalls.some((c) => c.event === "undelivered flushed")).toBe(true);
+  });
+
+  it("/wechat-setting 面板真的列出 /refresh 与「名单过期淘汰」两行（走真实 wiring，不是夹具）", async () => {
+    // panel.test.ts 用的是手搓 items；这条走 buildPanelItems()，证明 NATIVE_COMMANDS
+    // 与设置描述符确实进了面板（票 03-③ / 07-② 的判据）。
+    mockFiles({ "wechat-roster.json": rosterFile([{ path: CURRENT, at: Date.now() }]) });
+    // 分区切换绑在 cursorLeft/cursorRight 上（与 panel.test.ts 的替身一致）。
+    const keys = {
+      matches: (data: string, binding: string) =>
+        (binding === "tui.editor.cursorRight" && data === "\x1b[C") ||
+        (binding === "tui.editor.cursorLeft" && data === "\x1b[D") ||
+        (binding === "tui.select.down" && data === "\x1b[B") ||
+        (binding === "tui.select.up" && data === "\x1b[A") ||
+        (binding === "tui.select.confirm" && (data === "\r" || data === "\n")),
+    };
+    // 面板会用到 fg/bold/dim/underline 等多种着色方法；用一个「取最后一个字符串参数」的替身，
+    // 免得每加一种样式就要补一次 mock。
+    const theme: any = new Proxy(
+      {},
+      {
+        get: () => (...args: unknown[]) => {
+          const strings = args.filter((a): a is string => typeof a === "string");
+          return strings.length > 0 ? strings[strings.length - 1] : "";
+        },
+      },
+    );
+    let rendered: string[] = [];
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    let component: any;
+    vi.mocked(ctx.ui.custom).mockImplementation(async (factory: any) => {
+      component = factory({ requestRender: vi.fn() }, theme, keys, vi.fn());
+      rendered = component.render(100);
+      return undefined;
+    });
+    await connect(pi, commands, ctx);
+
+    await commands.get("wechat-setting")!.handler(undefined, ctx);
+
+    // 默认落在「原生」区：`/refresh` 这一行要显示 `[on ]`。
+    // 断言状态而不只是名字，才能证明面板拿的是**真命令 id**（默认开，见 ADR-0026 D6）。
+    const renderedLines: string[] = rendered;
+    const refreshLine = renderedLines.find((line) => line.includes("/refresh"));
+    expect(refreshLine, rendered.join("\n")).toBeDefined();
+    expect(refreshLine).toContain("[on ]");
+
+    // → 两次到「设置」区：名单过期淘汰**渲染的是设置值**（`[关闭 ]` / `[N 天 ]` /
+    // `[继承 …]`），不是命令的 on/off。少了 `setting:` 描述符，这一行会退化成 `[off ]`。
+    component.handleInput("\x1b[C");
+    component.handleInput("\x1b[C");
+    const settingLines: string[] = component.render(100);
+    const ttlLine = settingLines.find((line) => line.includes("名单过期淘汰"));
+    expect(ttlLine, settingLines.join("\n")).toBeDefined();
+    expect(ttlLine!).toMatch(/\[(关闭 |\d+ 天 |继承 [^\]]+)\]/);
+    const timeoutLine = settingLines.find((line) => line.includes("不活跃超时"));
+    expect(timeoutLine!).toMatch(/\[(\d+s |继承 [^\]]+)\]/);
+  });
+
+  it("面板项目级作用域显示「继承」档：项目未设时列出用户级的值（Tab 切换真实生效）", async () => {
+    // 用户级 30 天、项目级不设 → 项目作用域应显示「继承 30 天」，而不是 30 天或关闭。
+    mockFiles({
+      "wechat-roster.json": rosterFile([{ path: CURRENT, at: Date.now() }]),
+      "agent/wechatbot.json": JSON.stringify({ rosterTtlDays: 30 }),
+      "proj/.pi/wechatbot.json": JSON.stringify({}),
+    });
+    const keys = {
+      matches: (data: string, binding: string) =>
+        (binding === "tui.editor.cursorRight" && data === "\x1b[C") ||
+        (binding === "tui.editor.cursorLeft" && data === "\x1b[D") ||
+        (binding === "tui.select.down" && data === "\x1b[B") ||
+        (binding === "tui.select.up" && data === "\x1b[A") ||
+        (binding === "tui.select.confirm" && (data === "\r" || data === "\n")),
+    };
+    const theme: any = new Proxy(
+      {},
+      {
+        get: () => (...args: unknown[]) => {
+          const strings = args.filter((a): a is string => typeof a === "string");
+          return strings.length > 0 ? strings[strings.length - 1] : "";
+        },
+      },
+    );
+    let component: any;
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx();
+    vi.mocked(ctx.ui.custom).mockImplementation(async (factory: any) => {
+      component = factory({ requestRender: vi.fn() }, theme, keys, vi.fn());
+      return undefined;
+    });
+    await connect(pi, commands, ctx);
+    await commands.get("wechat-setting")!.handler(undefined, ctx);
+
+    // 用户级作用域：显示用户自己的值。
+    component.handleInput("\x1b[C");
+    component.handleInput("\x1b[C");
+    const userLine: string = component
+      .render(100)
+      .find((line: string) => line.includes("名单过期淘汰"));
+    expect(userLine).toContain("30 天");
+
+    // Tab → 项目级作用域：项目没设，显示「继承 30 天」。
+    component.handleInput("\t");
+    const projectLine: string = component
+      .render(100)
+      .find((line: string) => line.includes("名单过期淘汰"));
+    expect(projectLine).toContain("继承");
+    expect(projectLine).toContain("30 天");
+  });
+
+  it("/help 默认列出 /refresh（取回结果的入口要能被发现）", async () => {
+    const entriesRef = { list: [] as any[] };
+    await connectAndPair(entriesRef);
+
+    await bot().onMessageCb(makeMsg("/help"));
+    expect(replyTexts().some((t) => t.includes("/refresh"))).toBe(true);
+  });
+
+  it("连接成功那一刻状态栏就是 `connected`（不能一直停在 `connecting`），并带上 pending", async () => {
+    // 状态栏是这份桥唯一的常驻观测面（AGENTS.md）：连上后停在 `connecting`，用户既看不出
+    // 桥好没好，也看不到 `+N pending`。这条只驱动「连接」这一个动作，不发任何报文。
+    mockFiles({
+      "wechat-roster.json": rosterFile([{ path: CURRENT, at: Date.now() }]),
+    });
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx({
+      sessionManager: {
+        getBranch: vi.fn(() => [
+          assistantEntry("a1", "上次没送出去的正文"),
+          {
+            type: "custom",
+            id: "mark-a1",
+            customType: "wechat-undelivered",
+            data: { entryId: "a1", at: Date.now() },
+          },
+        ]),
+        getSessionFile: vi.fn(() => CURRENT),
+      },
+    });
+    await connect(pi, commands, ctx);
+
+    const statuses = ctx.ui.setStatus.mock.calls.map((c: any[]) => String(c[1]));
+    const last = statuses[statuses.length - 1] ?? "";
+    expect(last).toContain("connected");
+    expect(last).toContain("+1 pending");
+  });
+
+  it("只读当前分支：被 rewind/fork 放弃的分支里的标记不算待补发，也不推它的正文", async () => {
+    // `getEntries()` 是整份会话文件（含放弃的分支），`getBranch()` 才是当前历史。
+    const abandonedMark = {
+      type: "custom",
+      id: "mark-gone",
+      customType: "wechat-undelivered",
+      data: { entryId: "gone", at: Date.now() },
+    };
+    const onBranch = [assistantEntry("kept", "当前分支的正文")];
+    const wholeFile = [
+      ...onBranch,
+      assistantEntry("gone", "被回退掉的正文"),
+      abandonedMark,
+    ];
+    mockFiles({ "wechat-roster.json": rosterFile([{ path: CURRENT, at: Date.now() }]) });
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx({
+      sessionManager: {
+        getEntries: vi.fn(() => wholeFile),
+        getBranch: vi.fn(() => onBranch),
+        getSessionFile: vi.fn(() => CURRENT),
+      },
+    });
+    await connect(pi, commands, ctx);
+
+    const statuses = ctx.ui.setStatus.mock.calls.map((c: any[]) => String(c[1]));
+    expect(statuses[statuses.length - 1] ?? "").not.toContain("pending");
+
+    // `/refresh` 也不该把放弃分支里的正文发出去。
+    await bot().onMessageCb(makeMsg("/refresh"));
+    expect(replyTexts().every((t) => !t.includes("被回退掉的正文"))).toBe(true);
+    expect(replyTexts().some((t) => t.includes("没有未送达的回复"))).toBe(true);
+  });
+
+  it("切会话后状态栏按新会话重算：旧会话的 pending 不跟过去", async () => {
+    // 会话条目按「当前会话文件」区分：这是切会话后重算的前提，替身必须能表达。
+    const markFor = (entryId: string) => ({
+      type: "custom",
+      id: `mark-${entryId}`,
+      customType: "wechat-undelivered",
+      data: { entryId, at: Date.now() },
+    });
+    let path = CURRENT;
+    const byPath: Record<string, any[]> = {
+      [CURRENT]: [assistantEntry("a1", "旧会话里没送出去的正文"), markFor("a1")],
+      [OTHER]: [assistantEntry("b1", "新会话的正文")],
+    };
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: 200 },
+        { path: OTHER, at: 300 },
+      ]),
+    });
+    const { pi, handlers, commands, commandCtx, flushCommands } = makeFakePi();
+    const ctx = makeFakeCtx({
+      sessionManager: {
+        getBranch: vi.fn(() => byPath[path] ?? []),
+        getEntries: vi.fn(() => byPath[path] ?? []),
+        getSessionFile: vi.fn(() => path),
+      },
+    });
+    await connect(pi, commands, ctx);
+
+    const statuses = () => ctx.ui.setStatus.mock.calls.map((c: any[]) => String(c[1]));
+    expect(statuses()[statuses().length - 1]).toContain("+1 pending");
+
+    await bot().onMessageCb(makeMsg("/resume"));
+    await bot().onMessageCb(makeMsg("1")); // 1 = OTHER（最近访问更近）
+    await flushCommands();
+    expect(commandCtx.switchSession).toHaveBeenCalledWith(OTHER);
+
+    path = OTHER;
+    await fire(handlers, "session_shutdown", {}, ctx);
+    await fire(handlers, "session_start", {}, ctx);
+
+    // 新会话没有未送达：状态栏必须是 connected 且不再挂旧会话的 +1
+    // （只断言「不含 pending」会被卡在 connecting 的状态糊过去，等于没测）。
+    const last = statuses()[statuses().length - 1] ?? "";
+    expect(last).toContain("connected");
+    expect(last).not.toContain("pending");
+  });
+
+  it("推送成功的条目不会被后续补发重发", async () => {
+    const entriesRef = { list: [] as any[] };
+    const { handlers, ctx } = await connectAndPair(entriesRef);
+    entriesRef.list = [assistantEntry("a1", "推成功的结果")];
+    await settleWithText(handlers, ctx, "推成功的结果");
+    // 前提：这一条确实立过案并推成功（否则「没重发」是因为压根没标记，测试就是空的）。
+    expect(bot().send).toHaveBeenCalledTimes(1);
+    expect(h.appended.some((e) => e.data?.via === "push")).toBe(true);
+    vi.mocked(bot().reply).mockClear();
+
+    await bot().onMessageCb(makeMsg("/refresh"));
+    expect(replyTexts().some((t) => t.includes("推成功的结果"))).toBe(false);
+    expect(replyTexts().some((t) => t.includes("没有未送达的回复"))).toBe(true);
+  });
+
+  it("正文已被裁剪时 /refresh 明说无法补发，不谎报「没有未送达的回复」", async () => {
+    // 标记还在、正文已不在分支里（历史被裁剪）：按已处理记账是对的，但沉默地记掉
+    // 再加上一句「没有未送达」就是谎报——用户确实丢了一条回复。
+    const branch = [
+      userEntry("u1", "去查一下"),
+      {
+        type: "custom",
+        id: "mark-gone",
+        customType: "wechat-undelivered",
+        data: { entryId: "gone", at: Date.now() },
+      },
+    ];
+    mockFiles({ "wechat-roster.json": rosterFile([{ path: CURRENT, at: Date.now() }]) });
+    const { pi, commands } = makeFakePi();
+    const ctx = makeFakeCtx({
+      sessionManager: {
+        // 桥自己追加的标记也要走同一条分支（否则「按已处理记账」永远看不到）。
+        getBranch: vi.fn(() => [...branch, ...h.appendedEntries]),
+        getSessionFile: vi.fn(() => CURRENT),
+      },
+    });
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/refresh"));
+    const replies = replyTexts();
+    expect(replies.some((t) => t.includes("已不在会话里"))).toBe(true);
+    expect(replies.some((t) => t.includes("没有未送达"))).toBe(false);
+
+    // 按已处理记账：再发一次就是真的没有待补发了（不会永远挂在 pending 上）。
+    vi.mocked(bot().reply).mockClear();
+    await bot().onMessageCb(makeMsg("/refresh"));
+    expect(replyTexts().some((t) => t.includes("没有未送达的回复"))).toBe(true);
+  });
+
+  it("桥没连上时未认领 run 的正文被跳过，但会留痕（不再静默丢弃）", async () => {
+    const { pi, handlers } = makeFakePi();
+    wechatBridge(pi);
+    const ctx = makeFakeCtx();
+
+    await fire(
+      handlers,
+      "agent_end",
+      { messages: [{ role: "assistant", content: [{ type: "text", text: "委派结果：三条" }] }] },
+      ctx,
+    );
+    await fire(handlers, "agent_settled", { aborted: false }, ctx);
+
+    const skipped = h.logCalls.find(
+      (c) => c.event === "undelivered skipped — bridge not connected",
+    );
+    expect(skipped?.data).toMatchObject({ connected: false });
+  });
+
+  it("桥没连上时本地输入的 run 不写「bridge not connected」：那行是「断线丢正文」的判据", async () => {
+    // 反例（连接判定排在来源判定之前）会把每一轮 TUI 本地 run 都记成
+    // 「断线期间有正文没记也没推」，而那种正文本来就不进未送达。
+    const { pi, handlers } = makeFakePi();
+    wechatBridge(pi);
+    const ctx = makeFakeCtx();
+
+    await fire(handlers, "input", { source: "interactive", text: "本地输入" }, ctx);
+    await fire(
+      handlers,
+      "agent_end",
+      { messages: [{ role: "assistant", content: [{ type: "text", text: "本地跑的活" }] }] },
+      ctx,
+    );
+    await fire(handlers, "agent_settled", { aborted: false }, ctx);
+
+    expect(
+      h.logCalls.some((c) => c.event === "undelivered skipped — bridge not connected"),
+    ).toBe(false);
   });
 });

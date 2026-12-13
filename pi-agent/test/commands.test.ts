@@ -100,7 +100,9 @@ describe("NATIVE_COMMANDS", () => {
     expect(nativeCommandById("new").exempt).toBe(true);
   });
 
-  it("does not mark status / help as exempt", () => {
+  it("does not mark refresh / status / help as exempt", () => {
+    // /refresh 默认开启但仍可在面板关闭（ADR-0026 D6）：它是取回结果的入口，不是紧急中止。
+    expect(nativeCommandById("refresh").exempt).toBe(false);
     expect(nativeCommandById("status").exempt).toBe(false);
     expect(nativeCommandById("help").exempt).toBe(false);
   });
@@ -112,6 +114,7 @@ describe("NATIVE_COMMANDS", () => {
       "help",
       "history",
       "new",
+      "refresh",
       "reload",
       "resume",
       "status",

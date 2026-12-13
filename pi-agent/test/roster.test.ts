@@ -5,6 +5,7 @@ import {
   admitCurrent,
   admitSearchedSession,
   archiveSession,
+  expireSessions,
   emptyRoster,
   newSessionBlocker,
   orderedSessions,
@@ -157,5 +158,114 @@ describe("检索切入的入列与挤位（ADR-0022）", () => {
     expect(result.added).toBe(true);
     expect(result.evictedPath).toBeUndefined();
     expect(result.roster.sessions[0]).toMatchObject({ path: "/s/a", lastVisitedAt: 5, messageCount: 9 });
+  });
+});
+
+describe("过期淘汰（ADR-0025）", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const now = Date.UTC(2026, 11, 13, 0, 0, 0);
+  const old = now - 30 * DAY;
+  const fresh = now - 1 * DAY;
+
+  function rosterWith(...sessions: RosterSession[]): WorkspaceRoster {
+    let roster = emptyRoster();
+    for (const s of sessions) roster = addSession(roster, s).roster;
+    return roster;
+  }
+
+  it("最近访问与 mtime 都超期 → 移出名单；除 sessions 外的字段一个都不动", () => {
+    // 带上非默认的 archived / enabled / initialized / pendingDestination：
+    // 只有它们原样保留，「过期淘汰只碰 sessions」（ADR-0025 D4）才是被证过的。
+    const roster: WorkspaceRoster = {
+      ...rosterWith(session("/s/old", old), session("/s/fresh", fresh)),
+      archived: ["/s/gone"],
+      enabled: true,
+      initialized: true,
+      pendingDestination: true,
+    };
+    const result = expireSessions(roster, {
+      lastActiveAt: new Map(),
+      now,
+      ttlDays: 7,
+    });
+    expect(result.roster.sessions.map((s) => s.path)).toEqual(["/s/fresh"]);
+    expect(result.removed.map((s) => s.path)).toEqual(["/s/old"]);
+    expect(result.roster.archived).toEqual(["/s/gone"]);
+    expect(result.roster.enabled).toBe(true);
+    expect(result.roster.initialized).toBe(true);
+    expect(result.roster.pendingDestination).toBe(true);
+  });
+
+  it("mtime 新鲜、lastVisitedAt 陈旧 → 保留（本地活跃也算活跃）", () => {
+    const roster = rosterWith(session("/s/old", old));
+    const result = expireSessions(roster, {
+      lastActiveAt: new Map([["/s/old", fresh]]),
+      now,
+      ttlDays: 7,
+    });
+    expect(result.roster).toBe(roster);
+    expect(result.removed).toEqual([]);
+  });
+
+  it("mtime 读不到 → 退回 lastVisitedAt 判定", () => {
+    const roster = rosterWith(session("/s/old", old), session("/s/fresh", fresh));
+    const result = expireSessions(roster, {
+      lastActiveAt: new Map([["/s/fresh", fresh]]),
+      now,
+      ttlDays: 7,
+    });
+    expect(result.removed.map((s) => s.path)).toEqual(["/s/old"]);
+  });
+
+  it("活跃时间未知（0）不判死：宁可少清，不多清", () => {
+    const roster = rosterWith(session("/s/unknown", 0));
+    const result = expireSessions(roster, {
+      lastActiveAt: new Map(),
+      now,
+      ttlDays: 7,
+    });
+    expect(result.roster).toBe(roster);
+    expect(result.removed).toEqual([]);
+  });
+
+  it("当前会话超期也保留", () => {
+    const roster = rosterWith(session("/s/old", old));
+    const result = expireSessions(roster, {
+      lastActiveAt: new Map(),
+      now,
+      ttlDays: 7,
+      currentPath: "/s/old",
+    });
+    expect(result.roster).toBe(roster);
+  });
+
+  it("窗口为 0（关闭）→ 一条都不动", () => {
+    const roster = rosterWith(session("/s/old", old));
+    const result = expireSessions(roster, {
+      lastActiveAt: new Map(),
+      now,
+      ttlDays: 0,
+    });
+    expect(result.roster).toBe(roster);
+    expect(result.removed).toEqual([]);
+  });
+
+  it("只动 sessions：enabled / initialized / pendingDestination / archived 原样", () => {
+    const roster: WorkspaceRoster = {
+      ...rosterWith(session("/s/old", old), session("/s/keep", fresh)),
+      enabled: true,
+      initialized: true,
+      pendingDestination: true,
+      archived: ["/s/archived"],
+    };
+    const result = expireSessions(roster, {
+      lastActiveAt: new Map(),
+      now,
+      ttlDays: 7,
+    });
+    expect(result.roster.enabled).toBe(true);
+    expect(result.roster.initialized).toBe(true);
+    expect(result.roster.pendingDestination).toBe(true);
+    expect(result.roster.archived).toEqual(["/s/archived"]);
   });
 });
