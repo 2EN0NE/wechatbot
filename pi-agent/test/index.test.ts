@@ -317,8 +317,8 @@ afterEach(async () => {
     await fire(handlers, "session_shutdown", {}, makeFakeCtx());
   }
   vi.useRealTimers();
-  // 远端豁免接口挂在 globalThis 上，跨用例必须清理（ADR-0014）。
-  delete (globalThis as { __confirmGateApi?: unknown }).__confirmGateApi;
+  // 免确认接口挂在 globalThis 上，跨用例必须清理（ADR-0150 D7）。
+  delete (globalThis as { __noAgentConfirmApi?: unknown }).__noAgentConfirmApi;
 });
 
 // ── 用例 ───────────────────────────────────────────────────────────────
@@ -1334,33 +1334,16 @@ describe("journal 写盘失败时不谎报成功（ADR-0013）", () => {
 // ── 远端豁免接线（ADR-0014）──────────────────────────────────────────────
 
 interface FakeConfirmGate {
-  hasLicense: ReturnType<typeof vi.fn>;
-  isArmed: ReturnType<typeof vi.fn>;
-  arm: ReturnType<typeof vi.fn>;
-  disarm: ReturnType<typeof vi.fn>;
+  isEnabled: ReturnType<typeof vi.fn>;
 }
 
-function installFakeConfirmGate(
-  overrides: { licensed?: boolean; armed?: boolean } = {},
-): FakeConfirmGate {
-  const disarm = vi.fn();
-  const gate: FakeConfirmGate = {
-    hasLicense: vi.fn(() => overrides.licensed ?? true),
-    isArmed: vi.fn(() => overrides.armed ?? true),
-    arm: vi.fn(() => (overrides.licensed === false ? undefined : disarm)),
-    disarm,
-  };
-  (globalThis as { __confirmGateApi?: unknown }).__confirmGateApi = {
-    hasLicense: gate.hasLicense,
-    isArmed: gate.isArmed,
-    owners: () => ["wechat"],
-    arm: gate.arm,
-    status: () => ({
-      license: overrides.licensed ?? true,
-      armed: overrides.armed ?? true,
-      owners: ["wechat"],
-      mode: overrides.armed === false ? "licensed-idle" : "armed",
-    }),
+/**
+ * 装一个只读免确认接口（ADR-0150 D7）：只有 `isEnabled`，通道既开不了也关不掉它。
+ */
+function installFakeConfirmGate(overrides: { enabled?: boolean } = {}): FakeConfirmGate {
+  const gate: FakeConfirmGate = { isEnabled: vi.fn(() => overrides.enabled ?? true) };
+  (globalThis as { __noAgentConfirmApi?: unknown }).__noAgentConfirmApi = {
+    isEnabled: gate.isEnabled,
   };
   return gate;
 }
@@ -1369,18 +1352,18 @@ function replyTexts(): string[] {
   return vi.mocked(bot().reply).mock.calls.map((c: any[]) => String(c[1]));
 }
 
-describe("远端豁免接线（ADR-0014）", () => {
-  it("连接就绪即 arm('wechat')，会话关闭即 disarm（幂等）", async () => {
+describe("免确认模式接线（ADR-0150）", () => {
+  it("连接只读状态：不写全局桥，也不留任何占用凭据", async () => {
     const gate = installFakeConfirmGate();
     const { pi, handlers, commands } = makeFakePi();
     const ctx = makeFakeCtx();
     await connect(pi, commands, ctx);
 
-    expect(gate.arm).toHaveBeenCalledWith("wechat");
-    expect(gate.disarm).not.toHaveBeenCalled();
-
+    expect(gate.isEnabled).toHaveBeenCalled();
+    const probesAtConnect = gate.isEnabled.mock.calls.length;
+    // 断开不再探测/释放：占用语义已退役，桥没有可交回的凭据
     await fire(handlers, "session_shutdown", {}, ctx);
-    expect(gate.disarm).toHaveBeenCalledTimes(1);
+    expect(gate.isEnabled).toHaveBeenCalledTimes(probesAtConnect);
   });
 
   it("无豁免接口时连接照常成功（fail-soft，不 arm 也不抛错）", async () => {
@@ -1405,40 +1388,15 @@ describe("远端豁免接线（ADR-0014）", () => {
       startWechat.handler(undefined, ctx),
     ]);
     expect(h.bots).toHaveLength(1);
-    expect(gate.arm).toHaveBeenCalledTimes(1);
+    expect(gate.isEnabled).toHaveBeenCalled();
     expect(
       h.logCalls.some((c) => c.event === "connect ignored — already connecting"),
     ).toBe(true);
-
-    // 拒绝发生在占用之后，所以 arm / disarm 仍然配平（不泄漏 selector 引用计数）。
-    await fire(handlers, "session_shutdown", {}, ctx);
-    expect(gate.disarm).toHaveBeenCalledTimes(1);
-  });
-
-  it("解除函数抛错（selector 侧 stale ctx）不打断关闭流程：先摘引用再调用，不重放坏引用", async () => {
-    const gate = installFakeConfirmGate();
-    gate.disarm.mockImplementation(() => {
-      throw new Error("This extension ctx is stale after session replacement or reload.");
-    });
-    const { pi, handlers, commands } = makeFakePi();
-    const ctx = makeFakeCtx();
-    await connect(pi, commands, ctx);
-    const activeBot = bot();
-
-    await expect(fire(handlers, "session_shutdown", {}, ctx)).resolves.toBeUndefined();
-
-    expect(activeBot.stop).toHaveBeenCalledTimes(1);
-    expect(gate.disarm).toHaveBeenCalledTimes(1);
-    expect(h.logCalls.some((c) => c.event === "confirm gate disarm failed")).toBe(true);
-
-    // 引用已摘除：再次关闭不会重放同一个坏解除函数（否则 selector 侧引用计数永不递减）。
-    await fire(handlers, "session_shutdown", {}, ctx);
-    expect(gate.disarm).toHaveBeenCalledTimes(1);
   });
 
   it("接口探测抛错：拒绝回执指出接口异常，而不是误导为「没带启动参数」", async () => {
     installFakeConfirmGate();
-    (globalThis as { __confirmGateApi?: any }).__confirmGateApi.isArmed = () => {
+    (globalThis as { __noAgentConfirmApi?: any }).__noAgentConfirmApi.isEnabled = () => {
       throw new Error("This extension ctx is stale after session replacement or reload.");
     };
     const { pi, commands } = makeFakePi();
@@ -1452,12 +1410,12 @@ describe("远端豁免接线（ADR-0014）", () => {
     );
     expect(refusal).toContain("the confirm-gate API raised");
     expect(refusal).toContain("This extension ctx is stale");
-    expect(refusal).not.toContain("Start pi with --unattended-confirm");
+    expect(refusal).not.toContain("Start pi with --no-agent-confirm");
   });
 
   it("读取闸门方法的 getter 抛错时拒绝替换，不当成未安装", async () => {
-    (globalThis as { __confirmGateApi?: unknown }).__confirmGateApi = {
-      get hasLicense() { throw new Error("Cannot read gate"); },
+    (globalThis as { __noAgentConfirmApi?: unknown }).__noAgentConfirmApi = {
+      get isEnabled() { throw new Error("Cannot read gate"); },
     };
     mockFiles({ "wechatbot.json": JSON.stringify({ commands: { status: "on" } }) });
     const { pi, commands, commandCtx, flushCommands } = makeFakePi();
@@ -1474,12 +1432,11 @@ describe("远端豁免接线（ADR-0014）", () => {
     expect(replyTexts().join("\n")).toContain("confirm-gate API probe failed");
   });
 
-  it("未 armed：/new 直接回执拒绝，不触达 ctx.newSession（不挂起）", async () => {
-    const gate = installFakeConfirmGate({ licensed: false, armed: false });
+  it("未生效：/new 直接回执拒绝，不触达 ctx.newSession（不挂起）", async () => {
+    installFakeConfirmGate({ enabled: false });
     const { pi, commands, commandCtx } = makeFakePi();
     const ctx = makeFakeCtx();
     await connect(pi, commands, ctx);
-    expect(gate.arm).toHaveBeenCalledWith("wechat"); // 被拒 → 不占用
 
     await bot().onMessageCb(makeMsg("/new"));
 
@@ -1489,7 +1446,7 @@ describe("远端豁免接线（ADR-0014）", () => {
     ).toBe(true);
   });
 
-  it("armed + 被扩展取消：回执 cancel，且不残留重连标志（session_start 不重建 bot）", async () => {
+  it("生效期 + 被扩展取消：回执 cancel，且不残留重连标志（session_start 不重建 bot）", async () => {
     installFakeConfirmGate();
     const { pi, handlers, commands, commandCtx, flushCommands } = makeFakePi();
     commandCtx.newSession.mockResolvedValue({ cancelled: true });
@@ -1507,7 +1464,7 @@ describe("远端豁免接线（ADR-0014）", () => {
     expect(h.bots.length).toBe(botsBefore);
   });
 
-  it("armed + 会话替换成功：session_start 自动重连并补发 ack", async () => {
+  it("生效期 + 会话替换成功：session_start 自动重连并补发 ack", async () => {
     installFakeConfirmGate();
     const { pi, handlers, commands, flushCommands } = makeFakePi();
     const ctx = makeFakeCtx();
@@ -1646,9 +1603,9 @@ describe("无闸门接口时的会话替换（ADR-0024）", () => {
 // ── 会话替换后不得再用旧 ctx（pi 1.4 契约）───────────────────────────────
 
 describe("会话替换后的 stale ctx（ADR-0014 回归）", () => {
-  it("arm() 抛 stale 错（selector 旧 ctx）时连接照常成功，且不误报 Login failed", async () => {
+  it("状态探测抛 stale 错（selector 旧 ctx）时连接照常成功，且不误报 Login failed", async () => {
     const gate = installFakeConfirmGate();
-    gate.arm.mockImplementation(() => {
+    gate.isEnabled.mockImplementation(() => {
       throw new Error("This extension ctx is stale after session replacement or reload.");
     });
     const { pi, commands } = makeFakePi();

@@ -3,6 +3,9 @@
 - Status: accepted
 - 状态：**已接受**（2026-11-28）
 - 相关：本仓库 [`adr/0014`](0014-remote-confirm-exemption.md)（**本 ADR 推翻其 D3 的前半句**）；pi `docs/extensions.md#ui_prompt_start--ui_prompt_end`
+- ⚠️ **取值映射已变**（2026-12-13，上游 ADR-0150 单段生效）：下文表格里的 `armed` 现读作 `on`，
+  `licensed-idle` / `off` 合并读作 `off`（接 `__noAgentConfirmApi.isEnabled()`，见 [ADR-0014](0014-remote-confirm-exemption.md) 顶部修订）。
+  判定逻辑（存在才要求生效、缺失才放行、异常一律拒绝）不变。
 
 ## 背景
 
@@ -12,7 +15,7 @@ ADR-0014 D3 规定：`/new`、`/resume` 切换前先查 `confirmGateMode()`，�
 真机暴露了这个决策的代价：`exemption=off` 时**所有**会话导航（`/new`、`/resume` 选中、
 `/archive` 归档后去向）永久不可用。而 `off` 有两种成因，桥无法区分：
 
-1. 闸门接口存在但没带 `--unattended-confirm`（有守卫扩展，确有被拦风险）；
+1. 闸门接口存在但没带 `--no-agent-confirm`（有守卫扩展，确有被拦风险）；
 2. **闸门接口根本不存在**——此时会弹框的守卫也一起不存在（见下），完全没有被拦风险。
 
 成因 2 下拒绝是纯假阳性。判定之所以做不出，是因为 `confirmGateMode()` 把两种成因都折叠成 `"off"`。

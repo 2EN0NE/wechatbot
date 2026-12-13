@@ -144,10 +144,10 @@ _Avoid_: 前缀判定, 标签识别
 桥自身产生的中间信息（超时提醒、积压转存、发送失败、连接与会话状态），既非用户输入也非模型回复。呈现为 `[bridge] ` 前缀。
 _Avoid_: 系统消息, 工具消息, 提示
 
-**Remote exemption（远端豁免）**：
-pi 以 `--unattended-confirm` 启动授予许可后，远端通道（微信桥）用 `arm(owner)` 占用的一种模式；
-生效期间 selector 的确认对话框不弹框，改按调用点声明的默认值放行（未声明则取消）。
-通道断开即 `disarm()`，立刻恢复人工确认。
+**Remote exemption（远端豁免，旧称；现行词为「免确认模式」）**：
+pi 以 `--no-agent-confirm` 启动授予许可后的一种全进程状态；
+生效期间**任何扩展**的询问类对话框都立即返回（`confirm` → 否，其余 → 取消）。
+单段生效：带 flag 即生效，通道既开不了也关不掉它（ADR-0150）。
 _Avoid_: auto-confirm, skip-all, yolo mode
 
 **未送达回复（Undelivered reply）**：
@@ -163,9 +163,9 @@ _Avoid_: 主动发消息、定时推送（没有定时器）
 _Avoid_: 重发、重播、补推
 
 **Confirm gate（确认闸门）**：
-selector 暴露的通道无关弱桥接 `globalThis.__confirmGateApi`（`hasLicense` / `isArmed` / `arm`）。
+selector 暴露的通道无关**只读**弱桥接 `globalThis.__noAgentConfirmApi`（`isEnabled()`）。
 本仓库只读它判断「现在能不能安全地发起 `/new`」，不依赖 `@zenone/pi-selector` 包。
-确认接口未发布（`confirmGateAbsent`）才允许无闸门替换；已发布的接口必须是 `armed`，
+确认接口未发布（`confirmGateAbsent`）才允许无闸门替换；已发布的接口必须报告 `on`，
 探测异常不视为缺失。无闸门时，改由 pi 的 `ui_prompt_start/end` 观测第三方守卫是否弹框
 （[ADR-0024](docs/adr/0024-decouple-session-replace-from-confirm-gate.md)）。
 _Avoid_: selector API, dialog hook

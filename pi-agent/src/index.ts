@@ -91,7 +91,6 @@ import {
 import { authorizationState } from "./authorize.js";
 import { createJournal } from "./journal.js";
 import {
-  armConfirmGate,
   confirmGateAbsent,
   confirmGateLastError,
   confirmGateMode,
@@ -272,9 +271,8 @@ let waitingTuiPrompt: { kind: string } | null = null;
 /** 同一个框只提醒一次（嵌套框会合并成一段 span，但重复 start 仍可能发生）。 */
 let tuiPromptNotified = false;
 
-// 远端豁免（adr/0014）：微信连接期间 arm，断开即 disarm。解除函数同样跨实例保留——
-// 旧实例 session_shutdown 停 bot 时要用它释放占用。
-let disarmConfirmGate: (() => void) | undefined;
+// 免确认模式（ADR-0150）：单段生效，通道既开不了也关不掉它。连接/断开只需读状态，
+// 不再持有任何「占用」凭据。
 
 // 会话控制方法（newSession / switchSession）只存在于**命令** ctx（pi 1.4 起）。事件 handler
 // 拿不到命令 ctx，唯一官方通道是把这个内部命令经 sendUserMessage 派发：pi 会用
@@ -912,10 +910,10 @@ export default function wechatBridge(pi: ExtensionAPI) {
       .some((c) => c.name === name && c.source === "extension");
   }
 
-  /** 会话替换前置自检（ADR-0014 D3 / ADR-0024）：未 armed 就明确拒绝，不让用户干等。 */
+  /** 会话替换前置自检（ADR-0014 D3 / ADR-0024）：免确认未生效就明确拒绝，不让用户干等。 */
   function replaceRefusal(): string | null {
     const gateMode = confirmGateMode();
-    if (gateMode === "armed") return null;
+    if (gateMode === "on") return null;
     // 只在确认接口缺失时放行；坏接口不能证明守卫没加载（ADR-0024）。
     if (confirmGateAbsent()) {
       log.info("session replace allowed — no confirm gate in this process", {
@@ -926,10 +924,8 @@ export default function wechatBridge(pi: ExtensionAPI) {
     const probeError = confirmGateLastError();
     const reason = probeError !== undefined
       ? `the confirm-gate API raised: ${probeError}`
-      : gateMode === "off"
-        ? "Start pi with --unattended-confirm (and make sure the selector extension is installed)."
-        : "The bridge has not armed the exemption yet; check `/unattended status` in the pi terminal.";
-    log.warn("session replace refused — unattended exemption not armed", {
+      : "Start pi with --no-agent-confirm (and make sure the selector extension is installed).";
+    log.warn("session replace refused — no-agent mode is off", {
       mode: gateMode,
       probeError,
     });
@@ -1494,13 +1490,11 @@ export default function wechatBridge(pi: ExtensionAPI) {
       lines.push("Context: unknown");
     }
     if (lines.length === 0) lines.push("No usage data yet.");
-    // 远端豁免状态（adr/0014），并区分「没装闸门」与「装了没授权」（ADR-0024）：
-    // 两者都读到 off，但处置完全不同——后者要改启动命令，前者本就无需授权。
+    // 免确认模式状态（ADR-014 / ADR-0150），并区分「没装闸门」与「装了没带 flag（或已 /no-agent off）」
+    // （ADR-0024）：两者都读到 off，但处置完全不同——后者要改启动命令，前者本就无需授权。
     const gateMode = confirmGateMode();
-    if (gateMode === "armed") {
-      lines.push("Exemption: armed — TUI confirmations auto-answer");
-    } else if (gateMode === "licensed-idle") {
-      lines.push("Exemption: licensed-idle — WeChat bridge not connected");
+    if (gateMode === "on") {
+      lines.push("Exemption: on — TUI confirmations auto-answer");
     } else if (confirmGateAbsent()) {
       lines.push(
         "Exemption: not-gated — no confirm-gate extension; session replace relies on ui_prompt alerts",
@@ -1508,7 +1502,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
     } else if (confirmGateLastError() !== undefined) {
       lines.push("Exemption: off — confirm-gate API probe failed; check the pi extension");
     } else {
-      lines.push("Exemption: off — start pi with --unattended-confirm");
+      lines.push("Exemption: off — start pi with --no-agent-confirm");
     }
     if (waitingTuiPrompt) {
       lines.push(`TUI prompt: waiting (${waitingTuiPrompt.kind})`);
@@ -3510,17 +3504,15 @@ export default function wechatBridge(pi: ExtensionAPI) {
           listed: admission.sessions.length,
         });
       }
-      // 占用远端豁免（adr/0014）：连接期间没有真人在 TUI 前，selector 的确认框按调用点
-      // 声明的默认值直接放行。解除函数由 shutdownBot / 登录失败路径释放（幂等）。
-      // 先释放再占用：登录中重复执行 /wechat 时不能覆盖上一份解除函数（否则引用计数泄漏，
-      // selector 侧永远保持 armed）。
-      releaseConfirmGate();
-      disarmConfirmGate = armConfirmGate("wechat");
-      if (disarmConfirmGate) {
-        log.info("confirm gate armed", { owner: "wechat" });
+      // 免确认模式状态只读（ADR-0150 D7）：连上与否都不改变它，这里只记录本次连接看到的
+      // 状态，便于回执与排障区分「没带 flag」与「带了但没装 selector」。
+      const gateMode = confirmGateMode();
+      if (gateMode === "on") {
+        log.info("no-agent mode is on — TUI confirmations auto-answer");
       } else {
-        log.warn("confirm gate not armed — TUI confirmations may block /new", {
-          mode: confirmGateMode(),
+        log.warn("no-agent mode is off — TUI confirmations may block /new", {
+          mode: gateMode,
+          absent: confirmGateAbsent(),
         });
       }
       bridgeError = undefined;
@@ -3633,7 +3625,6 @@ export default function wechatBridge(pi: ExtensionAPI) {
       connected = false;
       finishRecovery?.(false);
       finishRecovery = null;
-      releaseConfirmGate();
       await gracefulStop(bot, startPromise);
       await Promise.allSettled([...inboundWork]);
       await seen.flush();
@@ -3658,26 +3649,6 @@ export default function wechatBridge(pi: ExtensionAPI) {
     }
   }
 
-  /** 释放远端豁免占用（幂等）。断开 / 登录失败 / 会话替换都会走到这里（adr/0014）。 */
-  function releaseConfirmGate(): void {
-    const disarm = disarmConfirmGate;
-    if (!disarm) return;
-    // 先摘引用再调用：解除函数可能抛错（selector 侧 stale ctx，见 adr/0014 补充 1），
-    // 若在调用之后才清空，坏引用会被重放、引用计数永久不降（违背 D2）。
-    disarmConfirmGate = undefined;
-    try {
-      disarm();
-    } catch (e) {
-      // 已处在断开边界（shutdown/登录失败），没有可返回的错误通道；占用的解除只是
-      // 「恢复 TUI 人工确认」的优化，记录后继续清理，不能让 bot 停不下来。
-      log.warn("confirm gate disarm failed", {
-        error: e instanceof Error ? e.message : String(e),
-      });
-      return;
-    }
-    log.info("confirm gate disarmed", { owner: "wechat" });
-  }
-
   /**
    * 释放单例锁并留痕（adr/0017）。释放失败不抛出（断开边界没有可返回的错误通道），
    * 但必须记下来——否则残锁只剩「下次启动靠出生证明判定 stale」这一条暗路，
@@ -3686,7 +3657,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
   async function releaseHeldLock(): Promise<void> {
     const holder = heldLock;
     if (!holder) return;
-    // 先清引用再释放：与 releaseConfirmGate 同理，失败后不留坏引用。
+    // 先清引用再释放：失败后不留坏引用，避免下一次连接重放坏闭包。
     heldLock = null;
     const released = await releaseBridgeLock(bridgeLockPath, {
       pid: holder.pid,
@@ -3720,7 +3691,6 @@ export default function wechatBridge(pi: ExtensionAPI) {
     claimedTurn = null;
     startedWechatTurn = null;
     runOrigin = "unknown";
-    releaseConfirmGate();
     // 先停止新工作，再等待已有工作，最后释放共享存储的锁。
     if (groupTimer !== null) {
       clearTimeout(groupTimer);

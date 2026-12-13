@@ -42,7 +42,7 @@ cd pi-agent && pi -e ./src/index.ts
 它对 SDK 的依赖写的是 `file:../nodejs`，单独拷走会找不到同仓的 `nodejs/dist`，报错是
 `ERR_MODULE_NOT_FOUND .../nodejs/dist/index.js` 或 `TS2307`，看不出根因。
 
-远端豁免有独立的前置条件，见下文[远端豁免](#远端豁免new-不被-tui-确认框拦住)。
+远端豁免有独立的前置条件，见下文[免确认模式](#免确认模式new-不被-tui-确认框拦住)。
 `ui_prompt_*` 等待回执需要 pi 1.6 或更新版本；旧版遇到第三方提示框时，微信侧不一定能收到提醒。
 
 ## 用法
@@ -205,45 +205,45 @@ pi 处理一个轮次时若超过阈值（默认 60 秒，可在 `/wechat-settin
 `auto-connect enabled workspace` / `auto-connect skipped — no usable stored credentials` /
 `auto-connect credentials probe failed` / `auto-connect stopped before QR — re-authentication required`。
 
-### 远端豁免（`/new` 不被 TUI 确认框拦住）
+### 免确认模式（`/new` 不被 TUI 确认框拦住）
 
 微信发起 `/new` 会走 `ctx.newSession()`，pi 随即触发 `session_before_switch`，
 `confirm-destructive`、`dirty-repo-guard` 等扩展会在终端弹确认框——没人按键就**永久阻塞**。
-桥通过「远端豁免」避免这一点：pi 以 `--unattended-confirm` 启动授予许可，桥在微信连接就绪时
-`arm("wechat")` 占用豁免，断开即释放；占用期间这些对话框按声明默认值自动放行。
+桥靠 pi 的**免确认模式**（Agent 免确认模式，旧称「远端豁免」）避免这一点：pi 以 `--no-agent-confirm`
+启动后，这些对话框按声明默认值自动放行；桥只**读**状态，既不掌握开关也不因断开而改变它。
 
-前置条件（两条都满足才是「无需人值守」）：
+前置条件：
 
-1. 装了提供 `globalThis.__confirmGateApi` 的扩展（如 `@zenone/pi-selector`）；桥**不依赖**该包，
-   只按鸭子类型读取。接口异常不影响微信连接，但会拒绝会话替换并给出诊断；
-2. pi 启动命令带 `--unattended-confirm`（写在 tmux 启动行 / 别名 / org `launchArgs` 里，不要每次手打）。
+1. 装了提供 `globalThis.__noAgentConfirmApi` 的扩展（如 `@zenone/pi-selector`）；桥**不依赖**该包，
+   只按鸭子类型读取 `isEnabled()`。接口异常不影响微信连接，但会拒绝会话替换并给出诊断；
+2. pi 启动命令带 `--no-agent-confirm`（写在 tmux 启动行 / 别名 / org `launchArgs` 里，不要每次手打）。
 
 三种环境的行为（[ADR-0024](docs/adr/0024-decouple-session-replace-from-confirm-gate.md)）：
 
 | 环境 | 行为 |
 | - | - |
-| 两条都满足（`armed`） | 确认框按默认值自动放行，`/new` 即时生效 |
-| 装了闸门但没带 flag | **明确拒绝回执**（有守卫，确有被拦风险）：`Cannot replace the session… Reason: exemption=off. Start pi with --unattended-confirm…` |
+| 带了 flag 且闸门在（`on`） | 确认框按默认值自动放行，`/new` 即时生效 |
+| 装了闸门但没带 flag | **明确拒绝回执**（有守卫，确有被拦风险）：`Cannot replace the session… Reason: exemption=off. Start pi with --no-agent-confirm…` |
 | 根本没装闸门（`not-gated`） | 直接派发：会弹框的守卫也依赖同一个包，包不在则框不在。若真有第三方守卫弹框，微信会收到 `Session change is waiting on a TUI prompt: …`，去终端按一下即可 |
 
 第一种是「无人值守」，第三种是「有人顺手按一下也行」——不再因为没装闸门就永久不可用。
 
 自查与行为：
 
-- pi 终端 `/unattended status` → `armed`（微信连接中）/ `licensed-idle`（有许可未连接）/ `off`（未授权）；
-  **命令不存在**说明闸门扩展根本没装（此时不应再传 `--unattended-confirm`，pi 会以
-  `Unknown option: --unattended-confirm` 拒绝启动——flag 由闸门扩展注册）；
-- 微信 `/status` 的 `Exemption:` 行四档：`armed` / `licensed-idle` / `off`（装了没授权）/
+- pi 终端 `/no-agent status` → `on`（生效中）/ `suspended`（被 `/no-agent off` 临时关闭）/ `off`（未带 flag）；
+  **命令不存在**说明闸门扩展根本没装（此时不应再传 `--no-agent-confirm`，pi 会以
+  `Unknown option: --no-agent-confirm` 拒绝启动——flag 由该扩展注册）；
+- 微信 `/status` 的 `Exemption:` 行三档：`on` / `off`（装了但没带 flag 或已被关闭）/
   `not-gated`（没装闸门）；有框在等人按时会再追加 `TUI prompt: waiting (<kind>)`；
-- 占用期间这是**全进程**行为：终端里人工操作 selector 也被自动放行（`/unattended disarm` 可立刻恢复）。
+- 生效期这是**全进程**行为：终端里人工操作对话框也一并被收口（`/no-agent off` 可立刻恢复人工确认）。
 
-日志（`~/.pi/logs/wechat_<YYYYMMDD>.log`）关键行：`confirm gate armed` / `confirm gate disarmed` /
-`confirm gate disarm failed` / `session replace allowed — no confirm gate in this process`（无闸门放行）/
-`tui prompt waiting for a human`（框出现，需人按）/ `session replace refused — unattended exemption not armed` /
+日志（`~/.pi/logs/wechat_<YYYYMMDD>.log`）关键行：`no-agent mode is on` / `no-agent mode is off` /
+`session replace allowed — no confirm gate in this process`（无闸门放行）/
+`tui prompt waiting for a human`（框出现，需人按）/ `session replace refused — no-agent mode is off` /
 `session replace dispatched`（已受理）/ `internal command unavailable — refusing session replace` /
 `session replace cancelled by extension` / `internal session command invoked without a live WeChat request`（残留请求被丢弃）。
 
-注意：`/unattended` 是 **pi 终端的扩展命令**，微信端发它不会执行（会被当作普通消息），
+注意：`/no-agent` 是 **pi 终端的扩展命令**，微信端发它不会执行（会被当作普通消息），
 微信侧请用 `/status`（需先在 `/wechat-setting` 开启）或看拒绝回执/日志。
 
 `/new`、`/resume` 的执行入口是内部命令 `wechat-internal-session`：`newSession` / `switchSession` 只存在于命令 ctx，

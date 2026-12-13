@@ -3,6 +3,7 @@
 - Status: accepted
 - 状态：**已接受**（2026-10-27）；**D3 的前半句已被 [ADR-0024](0024-decouple-session-replace-from-confirm-gate.md) 推翻**（2026-11-28）
 - 相关：nano-pi-agent-creator `docs/adr/0068-remote-mode-confirm-exemption-cwd-scoped.md`（机制与接口）、permission-gate 外部确认 ADR-0028（弱桥接形态先例）、本仓库 `adr/0004`（`/new` 依赖 `ctx.newSession()`）、`adr/0007`（命令穿透）
+- ⚠️ **部分被修订**（2026-12-13，上游 ADR-0150（nano-pi-agent-creator）单段生效 + 询问收口）：本 ADR 的「许可 `--unattended-confirm` + 通道 `arm(owner)` 占用」双段模型被上游取消——改为带 `--no-agent-confirm` 即生效、**收口**就地改写共享 `ctx.ui`、通道只读 `isEnabled()`。本仓库相应改动：`confirm-gate.ts` 收窄为只读探测（删 `arm`/`disarm`），`replaceRefusal` 判据改为 `confirmGateMode() === "on"`，「占用/释放」相关用例删除。救援入口在上游改为 `/no-agent off`。**迁移必须同批**：旧版 selector 只挂 `__confirmGateApi`，新版桥读不到 `__noAgentConfirmApi` 就会当「接口未发布 → not-gated」直接放行，而此时守卫仍在（可能停在终端等按键）；启动 flag 与 selector 一起换成 `--no-agent-confirm` 后不存在这种混搭。
 
 ## 背景
 
