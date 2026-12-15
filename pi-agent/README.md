@@ -243,6 +243,13 @@ pi 处理一个轮次时若超过阈值（默认 60 秒，可在 `/wechat-settin
 `session replace dispatched`（已受理）/ `internal command unavailable — refusing session replace` /
 `session replace cancelled by extension` / `internal session command invoked without a live WeChat request`（残留请求被丢弃）。
 
+`session replace cancelled by extension` 的 data 带 `tuiPrompted` 与 `held`：整个替换调用期间一次
+`ui_prompt_start` 都没出现就不是人按的取消，而是某个 `session_before_switch` handler 直接
+`{cancel:true}` 拦下的（典型成因：工作区有未提交改动让 `dirty-repo-guard` 拒绝；或守卫用了旧版
+`@zenone/pi-selector` 副本，把收口返回的 `undefined` 当成了取消）。这种情形另记一条 warn
+`session replace cancelled without a TUI prompt — an extension guard vetoed it`，并在微信回执后
+补一句「没有弹出确认框：是扩展守卫拦下的…」，用户不必再猜「为什么没点过取消却说取消了」。
+
 注意：`/no-agent` 是 **pi 终端的扩展命令**，微信端发它不会执行（会被当作普通消息），
 微信侧请用 `/status`（需先在 `/wechat-setting` 开启）或看拒绝回执/日志。
 

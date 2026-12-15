@@ -120,6 +120,15 @@ export function buildSwitchCancelled(): string {
   return "会话切换已取消，未切换。等待期间收到的消息没有发送，请重发。";
 }
 
+/**
+ * 取消发生在没人按过确认框的情况下（ADR-0024 观测事件没出现）：只可能是 pi 里的扩展
+ * 在 `session_before_switch` 直接返回 `{cancel:true}` 拦下的。典型成因是工作区有未提交
+ * 改动（`dirty-repo-guard`），或守卫的依赖没跟上（旧版 selector 把收口返回的 undefined 当取消）。
+ */
+export function buildSilentCancelNote(): string {
+  return "（没有弹出确认框：是 pi 里的扩展守卫直接拦下了这次会话变更，常见原因是当前工作区有未提交改动。处理好后再试一次。）";
+}
+
 export function buildSwitchFailed(error: string): string {
   return `会话切换失败：${error}\n等待期间收到的消息没有发送，请重发。`;
 }

@@ -9,6 +9,7 @@ import {
   buildHistoryRecent,
   buildHistoryUnavailable,
   buildResumeMenu,
+  buildSilentCancelNote,
   buildSwitchSeparator,
   cleanSessionLabel,
   formatVisitedAt,
@@ -96,6 +97,13 @@ describe("会话菜单文案（ADR-0018 / 0021）", () => {
     expect(formatVisitedAt(0)).toBe("未知时间");
     expect(formatVisitedAt(Number.NaN)).toBe("未知时间");
     expect(formatVisitedAt(Date.UTC(2026, 0, 2, 3, 4))).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}$/);
+  });
+
+  it("静默取消的附注指向扩展守卫与未提交改动（ADR-0024 观测）", () => {
+    const note = buildSilentCancelNote();
+    expect(note).toContain("没有弹出确认框");
+    expect(note).toContain("扩展守卫");
+    expect(note).toContain("未提交改动");
   });
 });
 

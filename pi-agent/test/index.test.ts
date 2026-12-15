@@ -3214,6 +3214,17 @@ describe("/resume 与真实切入（ADR-0018 / 0020 / 0021）", () => {
     await flushCommands();
 
     expect(replyTexts().some((t) => t.includes("会话切换已取消"))).toBe(true);
+    // 没出现过确认框就不是人按的取消：回执要给出「扩展守卫拦下」这条线索，并单独留痕。
+    expect(replyTexts().some((t) => t.includes("没有弹出确认框"))).toBe(true);
+    const cancelled = h.logCalls.find((c) => c.event === "session replace cancelled by extension");
+    expect(cancelled?.data).toMatchObject({ kind: "switch", tuiPrompted: false, held: 1 });
+    expect(
+      h.logCalls.some(
+        (c) =>
+          c.level === "warn" &&
+          c.event === "session replace cancelled without a TUI prompt — an extension guard vetoed it",
+      ),
+    ).toBe(true);
     expect(
       vi.mocked(pi.sendUserMessage).mock.calls.filter((c: any[]) => c[1]?.deliverAs === "followUp"),
     ).toHaveLength(0);
@@ -3225,6 +3236,40 @@ describe("/resume 与真实切入（ADR-0018 / 0020 / 0021）", () => {
     // 没有待发通知就不会重连；本用例也没有凭证，自动连接不会启动。
     expect(h.bots.length).toBe(botsBefore);
     expect(replyTexts().some((t) => t.startsWith("=== 会话已切换 ==="))).toBe(false);
+  });
+
+  it("弹过确认框后取消（人在终端按的）：回执不猜成因", async () => {
+    mockFiles({
+      "wechat-roster.json": rosterFile([
+        { path: CURRENT, at: 200 },
+        { path: OTHER, at: 300 },
+      ]),
+    });
+    const { pi, handlers, commands, commandCtx, flushCommands } = makeFakePi();
+    let releaseSwitch: ((value: { cancelled: boolean }) => void) | undefined;
+    commandCtx.switchSession.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseSwitch = resolve;
+        }),
+    );
+    const { ctx } = navigableCtx();
+    await connect(pi, commands, ctx);
+
+    await bot().onMessageCb(makeMsg("/resume"));
+    await bot().onMessageCb(makeMsg("1"));
+    await fire(handlers, "ui_prompt_start", { kind: "confirm", title: "Switch session?" }, ctx);
+    await fire(handlers, "ui_prompt_end", { kind: "confirm" }, ctx);
+    releaseSwitch!({ cancelled: true });
+    await flushCommands();
+
+    expect(replyTexts().some((t) => t.includes("会话切换已取消"))).toBe(true);
+    expect(replyTexts().some((t) => t.includes("没有弹出确认框"))).toBe(false);
+    const cancelled = h.logCalls.find((c) => c.event === "session replace cancelled by extension");
+    expect(cancelled?.data).toMatchObject({ kind: "switch", tuiPrompted: true });
+    expect(
+      h.logCalls.some((c) => c.event === "session replace cancelled without a TUI prompt — an extension guard vetoed it"),
+    ).toBe(false);
   });
 
   it("处理超过 2 秒只提示一次等待，不重发", async () => {

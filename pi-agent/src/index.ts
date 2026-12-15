@@ -161,6 +161,7 @@ import {
   buildReplaceRefused,
   buildRosterFull,
   buildSeparatorUndelivered,
+  buildSilentCancelNote,
   buildSwitchCancelled,
   buildSwitchFailed,
   buildSwitchSeparator,
@@ -270,6 +271,11 @@ const heldMessages: IncomingMessage[] = [];
 let waitingTuiPrompt: { kind: string } | null = null;
 /** 同一个框只提醒一次（嵌套框会合并成一段 span，但重复 start 仍可能发生）。 */
 let tuiPromptNotified = false;
+/**
+ * 本次替换调用期间是否真的出现过 TUI 确认框。没有框就没人能按取消：
+ * 那种取消只能来自扩展 handler 直接 `{cancel:true}`，回执要给出这条线索。
+ */
+let replaceSawTuiPrompt = false;
 
 // 免确认模式（ADR-0150）：单段生效，通道既开不了也关不掉它。连接/断开只需读状态，
 // 不再持有任何「占用」凭据。
@@ -301,6 +307,7 @@ export function __resetSessionNavigationStateForTests(): void {
   reloadRequestedAt = 0;
   waitingTuiPrompt = null;
   tuiPromptNotified = false;
+  replaceSawTuiPrompt = false;
 }
 
 /**
@@ -1787,6 +1794,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
         }
       }
       replacePromptReply = msg;
+      replaceSawTuiPrompt = false;
       const result =
         action.kind === "new"
           ? await cmdCtx.newSession()
@@ -1797,12 +1805,23 @@ export default function wechatBridge(pi: ExtensionAPI) {
         // 会误触发重连并补发过期回执（adr/0014 D4）。
         pendingAfterReconnect = null;
         clearSwitchWaitNotice();
-        log.info("session replace cancelled by extension", { kind: action.kind });
+        const tuiPrompted = replaceSawTuiPrompt;
+        log.info("session replace cancelled by extension", {
+          kind: action.kind,
+          tuiPrompted,
+          held: heldMessages.length,
+        });
+        // 没有框却取消了：是扩展守卫拦的（典型成因：工作区有未提交改动），要把这条线索留痕。
+        if (!tuiPrompted) {
+          log.warn("session replace cancelled without a TUI prompt — an extension guard vetoed it");
+        }
         const resend = heldMessages.length ? " Messages sent while waiting were not delivered; please resend them." : "";
         await dropHeldMessages("replace-cancelled");
         await sendTextReply(
           msg,
-          (action.kind === "new" ? buildNewSessionCancelled() : buildSwitchCancelled()) + resend,
+          (action.kind === "new" ? buildNewSessionCancelled() : buildSwitchCancelled()) +
+            (tuiPrompted ? "" : `\n${buildSilentCancelNote()}`) +
+            resend,
         );
         return;
       }
@@ -3787,6 +3806,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
         : undefined;
     waitingTuiPrompt = { kind };
     const reply = replacePromptReply;
+    if (reply) replaceSawTuiPrompt = true;
     log.warn("tui prompt waiting for a human", {
       kind,
       duringSessionReplace: reply !== null,
@@ -3818,6 +3838,7 @@ export default function wechatBridge(pi: ExtensionAPI) {
     replacePromptReply = null;
     waitingTuiPrompt = null;
     tuiPromptNotified = false;
+    replaceSawTuiPrompt = false;
     // 未执行的替换请求不跨实例存活（ADR-0021 只允许 pendingAfterReconnect 跨这道缝）：
     // 留着会让新实例的 isSwitchPending() 持续为真，把后续正文全部静默暂存。
     if (pendingReplace) {
